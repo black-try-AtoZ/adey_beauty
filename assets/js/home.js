@@ -1,0 +1,2 @@
+const slides=[...document.querySelectorAll('.hero-slide')];
+if(slides.length){let current=0;const count=document.getElementById('slideCount');function show(i){slides[current].classList.remove('active');current=(i+slides.length)%slides.length;slides[current].classList.add('active');count.textContent=`0${current+1} / 0${slides.length}`;}document.getElementById('nextSlide').addEventListener('click',()=>show(current+1));document.getElementById('prevSlide').addEventListener('click',()=>show(current-1));setInterval(()=>show(current+1),5500);}

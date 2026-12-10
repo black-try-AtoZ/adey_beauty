@@ -1,0 +1,1 @@
+.profile-layout{display:grid;grid-template-columns:350px 1fr;gap:25px}.profile-layout h2{font:1.5rem Georgia,serif}@media(max-width:850px){.profile-layout{grid-template-columns:1fr}}

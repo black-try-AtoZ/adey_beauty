@@ -1,0 +1,9 @@
+<?php
+require_once 'functions.php';
+if(current_user()) redirect('profile.php');
+if($_SERVER['REQUEST_METHOD']==='POST'){verify_csrf();$name=trim($_POST['name']??'');$email=trim($_POST['email']??'');$pass=$_POST['password']??'';$confirm=$_POST['confirm_password']??'';
+ if(!$name||!filter_var($email,FILTER_VALIDATE_EMAIL)||strlen($pass)<6||$pass!==$confirm)flash('Enter valid details. Passwords must match and contain at least 6 characters.','error');
+ else{$s=db()->prepare('SELECT id FROM users WHERE email=?');$s->execute([$email]);if($s->fetch())flash('An account with this email already exists.','error');else{$s=db()->prepare('INSERT INTO users(name,email,password) VALUES(?,?,?)');$s->execute([$name,$email,password_hash($pass,PASSWORD_DEFAULT)]);session_regenerate_id(true);$_SESSION['user']=['id'=>(int)db()->lastInsertId(),'name'=>$name,'email'=>$email,'is_admin'=>0];redirect('profile.php');}}}
+$pageTitle='Create account';$pageCss='auth.css';require 'includes/header.php';?>
+<div class="auth-wrap"><form class="form-card" method="post"><span class="eyebrow">JOIN THE ADEY COMMUNITY</span><h1>Create account</h1><input type="hidden" name="csrf" value="<?=e(csrf_token())?>"><div class="form-group"><label>Full name</label><input class="form-control" name="name" required></div><div class="form-group"><label>Email address</label><input class="form-control" type="email" name="email" required></div><div class="form-group"><label>Password</label><input class="form-control" type="password" name="password" minlength="6" required></div><div class="form-group"><label>Confirm password</label><input class="form-control" type="password" name="confirm_password" minlength="6" required></div><button class="btn full">Create account</button><p class="auth-bottom">Already have an account? <a href="login.php">Sign in</a></p></form></div>
+<?php require 'includes/footer.php'; ?>

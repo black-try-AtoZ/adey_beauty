@@ -1,0 +1,8 @@
+Options -Indexes
+<FilesMatch "^(config\.php|functions\.php)$">
+  Require all denied
+</FilesMatch>
+
+<Files "products_seed.json">
+  Require all denied
+</Files>
