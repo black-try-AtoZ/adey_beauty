@@ -1,7 +1,194 @@
 <?php
-require_once 'functions.php';require_login();$id=(int)($_GET['id']??0);$s=db()->prepare('SELECT o.*,u.name,u.email FROM orders o JOIN users u ON u.id=o.user_id WHERE o.id=?');$s->execute([$id]);$order=$s->fetch();if(!$order||!user_order_access($order)){http_response_code(404);exit('Order not found.');}
-$it=db()->prepare('SELECT * FROM order_items WHERE order_id=?');$it->execute([$id]);$items=$it->fetchAll();
-if($_SERVER['REQUEST_METHOD']==='POST'){verify_csrf();$action=$_POST['action']??'';if($action==='reference'&&!is_admin()&&$order['payment_status']!=='Paid'){ $ref=trim($_POST['transaction_reference']??'');$u=db()->prepare('UPDATE orders SET transaction_reference=? WHERE id=?');$u->execute([$ref,$id]);flash('Payment reference submitted. The store will verify your payment.');redirect('order.php?id='.$id);}if(is_admin()&&$action==='paid'){$u=db()->prepare("UPDATE orders SET payment_status='Paid',paid_at=NOW() WHERE id=?");$u->execute([$id]);flash('Payment marked as paid.');redirect('order.php?id='.$id);}if(is_admin()&&$action==='delivered'){$u=db()->prepare("UPDATE orders SET delivery_status='Delivered',delivered_at=NOW() WHERE id=?");$u->execute([$id]);flash('Delivery status updated.');redirect('order.php?id='.$id);}}
-$pageTitle='Order #'.$id;$pageCss='order.css';require 'includes/header.php';?>
-<h1 class="section-title">Order #<?=$id?></h1><div class="order-layout"><div><section class="panel"><h2>Shipping information</h2><p><strong>Name:</strong> <?=e($order['name'])?></p><p><strong>Email:</strong> <?=e($order['email'])?></p><p><strong>Address:</strong> <?=e($order['address'])?></p><p><strong>Phone:</strong> <?=e($order['phone'])?></p><p><strong>Delivery zone:</strong> <?=e(str_replace('_',' ',$order['delivery_zone']))?></p><p><strong>Delivery:</strong> <span class="badge"><?=e($order['delivery_status'])?></span></p></section><section class="panel"><h2>Payment</h2><p><strong>Method:</strong> <?=e($order['payment_method'])?></p><p><strong>Status:</strong> <span class="badge"><?=e($order['payment_status'])?></span></p><?php if($order['transaction_reference']): ?><p><strong>Reference:</strong> <?=e($order['transaction_reference'])?></p><?php endif; ?><?php if($order['payment_status']!=='Paid'&&$order['payment_method']!=='Cash on Delivery'&&!is_admin()): ?><form method="post"><input type="hidden" name="csrf" value="<?=e(csrf_token())?>"><div class="form-group"><label>Telebirr / CBE Birr transaction reference</label><input class="form-control" name="transaction_reference" value="<?=e($order['transaction_reference'])?>" placeholder="Enter transaction ID" required></div><button class="btn">Submit payment reference</button></form><p class="muted">This website records your reference; payment must be verified by the store. It does not connect directly to Telebirr or CBE Birr.</p><?php endif; ?></section><section class="panel"><h2>Items</h2><?php foreach($items as $item): ?><div class="order-line"><img src="<?=e(product_image($item['image']))?>" alt=""><span><?=e($item['product_name'])?> × <?=$item['qty']?></span><strong><?=money($item['price']*$item['qty'])?></strong></div><?php endforeach; ?></section></div><aside class="panel"><h2>Order summary</h2><p>Items: <?=money($order['items_price'])?></p><p>Shipping: <?=money($order['shipping_price'])?></p><p>VAT: <?=money($order['tax_price'])?></p><h2 class="price"><?=money($order['total_price'])?></h2><?php if(is_admin()): ?><form method="post" class="admin-actions"><input type="hidden" name="csrf" value="<?=e(csrf_token())?>"><button class="btn" name="action" value="paid">Mark paid</button><button class="btn btn-outline" name="action" value="delivered">Mark delivered</button></form><?php endif; ?></aside></div>
+require_once 'functions.php';
+require_once __DIR__ . '/chapa.php';
+require_login();
+$id=(int)($_GET['id']??0);
+$s=db()->prepare('SELECT o.*,u.name,u.email FROM orders o JOIN users u ON u.id=o.user_id WHERE o.id=?');
+$s->execute([$id]);
+$order=$s->fetch();
+if(!$order||!user_order_access($order)){http_response_code(404);exit('Order not found.');}
+
+if($_SERVER['REQUEST_METHOD']==='POST'){
+    $action=$_POST['action']??'';
+    if($action==='collect_cod_payment'){
+        try{
+            record_cod_payment_collection($id);
+            flash('COD payment collection recorded.','success');
+        }catch(CodPaymentCollectionException $e){
+            flash($e->getMessage(),'error');
+        }catch(Throwable $e){
+            error_log('COD payment collection failed: '.$e->getMessage());
+            flash('COD payment collection could not be recorded.','error');
+        }
+        redirect('order.php?id='.$id);
+    }
+    verify_csrf();
+    if(is_admin() && $action==='paid'){
+        try{
+            db()->beginTransaction();
+            $lock=db()->prepare('SELECT payment_status,payment_method FROM orders WHERE id=? FOR UPDATE');
+            $lock->execute([$id]);
+            $locked=$lock->fetch();
+            if(!$locked || !in_array($locked['payment_method'],['Telebirr','CBE Birr'],true) || $locked['payment_status']!=='Pending'){
+                throw new PaymentWorkflowException('This payment is not eligible for approval.');
+            }
+            $receipt=db()->prepare("SELECT id FROM payment_receipts WHERE order_id=? AND review_status='Pending' ORDER BY submitted_at DESC,id DESC LIMIT 1 FOR UPDATE");
+            $receipt->execute([$id]);
+            $receiptId=(int)$receipt->fetchColumn();
+            if(!$receiptId) throw new PaymentWorkflowException('No pending receipt is available for approval.');
+            $previous=$locked['payment_status'];
+            $update=db()->prepare("UPDATE orders SET payment_status='Paid',paid_at=NOW() WHERE id=? AND payment_status='Pending'");
+            $update->execute([$id]);
+            if($update->rowCount()!==1) throw new PaymentWorkflowException('This payment is no longer eligible for approval.');
+            $receiptUpdate=db()->prepare("UPDATE payment_receipts SET review_status='Approved',reviewed_at=NOW(),updated_at=NOW() WHERE id=? AND review_status='Pending'");
+            $receiptUpdate->execute([$receiptId]);
+            if($receiptUpdate->rowCount()!==1) throw new PaymentWorkflowException('The selected receipt is no longer pending review.');
+            add_payment_audit($id,'payment_approved',$previous,'Paid','administrator',current_user()['id'],null,null,['receipt_id'=>$receiptId]);
+            db()->commit();
+            flash('Payment approved.','success');
+        }catch(PaymentWorkflowException $e){
+            if(db()->inTransaction())db()->rollBack();
+            flash($e->getMessage(),'error');
+        }catch(Throwable $e){
+            if(db()->inTransaction())db()->rollBack();
+            error_log('Payment approval failed: '.$e->getMessage());
+            flash('Payment could not be approved.','error');
+        }
+        redirect('order.php?id='.$id);
+    }
+    if(is_admin() && $action==='reject'){
+        $reason=trim((string)($_POST['rejection_reason']??''));
+        if(strlen($reason)<10){
+            flash('Provide a meaningful rejection reason of at least 10 characters.','error');
+            redirect('order.php?id='.$id);
+        }
+        try{
+            db()->beginTransaction();
+            $lock=db()->prepare('SELECT payment_status,payment_method FROM orders WHERE id=? FOR UPDATE');
+            $lock->execute([$id]);
+            $locked=$lock->fetch();
+            if(!$locked || !in_array($locked['payment_method'],['Telebirr','CBE Birr'],true) || $locked['payment_status']!=='Pending'){
+                throw new PaymentWorkflowException('This payment is not eligible for rejection.');
+            }
+            $receipt=db()->prepare("SELECT id FROM payment_receipts WHERE order_id=? AND review_status='Pending' ORDER BY submitted_at DESC,id DESC LIMIT 1 FOR UPDATE");
+            $receipt->execute([$id]);
+            $receiptId=(int)$receipt->fetchColumn();
+            if(!$receiptId) throw new PaymentWorkflowException('No pending receipt is available for rejection.');
+            $previous=$locked['payment_status'];
+            $update=db()->prepare("UPDATE orders SET payment_status='Rejected' WHERE id=? AND payment_status='Pending'");
+            $update->execute([$id]);
+            if($update->rowCount()!==1) throw new PaymentWorkflowException('This payment is no longer eligible for rejection.');
+            $receiptUpdate=db()->prepare("UPDATE payment_receipts SET review_status='Rejected',reviewed_at=NOW(),updated_at=NOW() WHERE id=? AND review_status='Pending'");
+            $receiptUpdate->execute([$receiptId]);
+            if($receiptUpdate->rowCount()!==1) throw new PaymentWorkflowException('The selected receipt is no longer pending review.');
+            add_payment_audit($id,'payment_rejected',$previous,'Rejected','administrator',current_user()['id'],null,$reason,['receipt_id'=>$receiptId]);
+            db()->commit();
+            flash('Payment rejected. The customer may submit a new receipt.','success');
+        }catch(PaymentWorkflowException $e){
+            if(db()->inTransaction())db()->rollBack();
+            flash($e->getMessage(),'error');
+        }catch(Throwable $e){
+            if(db()->inTransaction())db()->rollBack();
+            error_log('Payment rejection failed: '.$e->getMessage());
+            flash('Payment could not be rejected.','error');
+        }
+        redirect('order.php?id='.$id);
+    }
+    if(is_admin() && $action==='delivered'){
+        $u=db()->prepare("UPDATE orders SET delivery_status='Delivered',delivered_at=NOW() WHERE id=?");
+        $u->execute([$id]);
+        flash('Delivery status updated.');
+        redirect('order.php?id='.$id);
+    }
+}
+
+$it=db()->prepare('SELECT * FROM order_items WHERE order_id=?');
+$it->execute([$id]);
+$items=$it->fetchAll();
+$receipts=db()->prepare('SELECT * FROM payment_receipts WHERE order_id=? ORDER BY submitted_at DESC,id DESC');
+$receipts->execute([$id]);
+$receiptHistory=$receipts->fetchAll();
+$hasPendingReceipt=false;
+foreach($receiptHistory as $receipt){
+    if($receipt['review_status']==='Pending'){$hasPendingReceipt=true;break;}
+}
+$audits=db()->prepare('SELECT * FROM payment_audit_log WHERE order_id=? ORDER BY event_at DESC,id DESC');
+$audits->execute([$id]);
+$auditHistory=$audits->fetchAll();
+$chapaAttempts=[];
+if($order['payment_method']==='Chapa'){
+    $attempts=db()->prepare('SELECT * FROM chapa_payment_attempts WHERE order_id=? ORDER BY id DESC');
+    $attempts->execute([$id]);
+    $chapaAttempts=$attempts->fetchAll();
+}
+
+$pageTitle='Order #'.$id;$pageCss='order.css';
+require 'includes/header.php';
+?>
+<h1 class="section-title">Order #<?=$id?></h1>
+<div class="order-layout">
+<div>
+<section class="panel"><h2>Shipping information</h2><p><strong>Name:</strong> <?=e($order['name'])?></p><p><strong>Email:</strong> <?=e($order['email'])?></p><p><strong>Address:</strong> <?=e($order['address'])?></p><p><strong>Phone:</strong> <?=e($order['phone'])?></p><p><strong>Delivery zone:</strong> <?=e(str_replace('_',' ',$order['delivery_zone']))?></p><p><strong>Delivery:</strong> <span class="badge"><?=e($order['delivery_status'])?></span></p></section>
+<section class="panel"><h2>Payment</h2><p><strong>Method:</strong> <?=e($order['payment_method'])?></p><p><strong>Status:</strong> <span class="badge"><?=e($order['payment_status'])?></span></p>
+<?php if(in_array($order['payment_method'],['Telebirr','CBE Birr'],true)): ?>
+<p class="muted">A receipt submission does not confirm payment. Administrator verification is required.</p>
+<?php if((in_array($order['payment_status'],['Awaiting Payment','Rejected'],true)||($order['payment_status']==='Pending'&&!$hasPendingReceipt))&&!is_admin()): ?><a class="btn" href="payment.php?order=<?=$id?>"><?= $order['payment_status']==='Rejected'?'Submit a new receipt':'Submit payment receipt' ?></a><?php endif; ?>
+<?php if(!is_admin()&&$order['payment_status']==='Pending'&&$hasPendingReceipt): ?><p class="muted">Your payment is awaiting administrator verification.</p><?php endif; ?>
+<?php endif; ?>
+<?php if($order['payment_method']==='Chapa'): ?>
+    <?php if($order['payment_status']==='Pending'): ?><p class="alert alert-info">Payment verification is pending. This order will show Paid only after Chapa confirms it.</p><?php endif; ?>
+    <?php if($chapaAttempts): ?>
+        <div class="table-wrap"><table><thead><tr><th>Attempt</th><th>Status</th><th>Merchant reference</th><th>Chapa reference</th></tr></thead><tbody>
+        <?php foreach($chapaAttempts as $attempt): ?><tr><td>#<?=(int)$attempt['id']?></td><td><?=e($attempt['status'])?></td><td><?=e($attempt['merchant_reference'])?></td><td><?=e($attempt['chapa_reference']??'-')?></td></tr><?php endforeach; ?>
+        </tbody></table></div>
+    <?php endif; ?>
+    <?php $latestChapaAttempt=$chapaAttempts[0]??null; ?>
+    <?php if(!is_admin()&&$order['payment_status']!=='Paid'&&$chapaAttempts): ?>
+        <?php if(in_array($latestChapaAttempt['status'],['PENDING','INITIALIZING','UNKNOWN'],true)): ?>
+            <form method="post" action="chapa_return.php" class="admin-actions">
+                <input type="hidden" name="csrf" value="<?=e(csrf_token())?>">
+                <input type="hidden" name="attempt_id" value="<?=(int)$latestChapaAttempt['id']?>">
+                <button class="btn btn-outline" type="submit">Check payment status</button>
+            </form>
+        <?php endif; ?>
+        <?php if(chapa_retryable_attempt_status($latestChapaAttempt['status'])): ?>
+            <form method="post" action="chapa_checkout.php?order=<?=$id?>" class="admin-actions">
+                <input type="hidden" name="csrf" value="<?=e(csrf_token())?>">
+                <button class="btn" type="submit">Retry Chapa payment</button>
+            </form>
+        <?php endif; ?>
+        <?php if($latestChapaAttempt['status']==='VERIFICATION_MISMATCH'): ?>
+            <p class="alert alert-error">Payment details could not be matched. Contact the store before attempting another payment.</p>
+        <?php endif; ?>
+    <?php elseif(!is_admin()&&$order['payment_status']!=='Paid'&&!$chapaAttempts): ?>
+        <a class="btn" href="chapa_checkout.php?order=<?=$id?>">Continue to Chapa checkout</a>
+    <?php endif; ?>
+    <?php if(is_admin()&&$latestChapaAttempt&&$latestChapaAttempt['status']!=='SUCCESS'): ?>
+        <form method="post" action="chapa_return.php" class="admin-actions">
+            <input type="hidden" name="csrf" value="<?=e(csrf_token())?>">
+            <input type="hidden" name="attempt_id" value="<?=(int)$latestChapaAttempt['id']?>">
+            <button class="btn btn-outline" type="submit">Verify status with Chapa</button>
+        </form>
+    <?php endif; ?>
+<?php endif; ?>
+</section>
+<section class="panel"><h2>Items</h2><?php foreach($items as $item): ?><div class="order-line"><img src="<?=e(product_image($item['image']))?>" alt=""><span><?=e($item['product_name'])?> × <?=$item['qty']?></span><strong><?=money($item['price']*$item['qty'])?></strong></div><?php endforeach; ?></section>
+<section class="panel"><h2>Receipt history</h2><?php if(!$receiptHistory): ?><p class="muted">No receipts have been submitted.</p><?php else: foreach($receiptHistory as $receipt): ?><div class="receipt-row"><p><strong><?=e($receipt['review_status'])?></strong> — <?=e(date('d M Y H:i',strtotime($receipt['submitted_at'])))?></p><p>Amount: <?=money($receipt['submitted_amount'])?> | Method: <?=e($receipt['payment_method'])?></p><?php if($receipt['customer_transaction_reference']): ?><p>Reference: <?=e($receipt['customer_transaction_reference'])?></p><?php endif; ?><p>File: <?=e($receipt['original_filename'])?></p><a href="receipt.php?id=<?=(int)$receipt['id']?>">View receipt</a></div><?php endforeach; endif; ?></section>
+</div>
+<aside class="panel"><h2>Order summary</h2><p>Items: <?=money($order['items_price'])?></p><p>Shipping: <?=money($order['shipping_price'])?></p><p>VAT: <?=money($order['tax_price'])?></p><h2 class="price"><?=money($order['total_price'])?></h2>
+<?php if(is_admin()): ?>
+<?php if($order['payment_status']==='Pending'&&in_array($order['payment_method'],['Telebirr','CBE Birr'],true)): ?>
+<form method="post" class="admin-actions"><input type="hidden" name="csrf" value="<?=e(csrf_token())?>">
+<button class="btn" name="action" value="paid">Approve manual receipt</button><label class="form-group"><span>Rejection reason</span><textarea class="form-control" name="rejection_reason" minlength="10" required></textarea></label><button class="btn btn-outline" name="action" value="reject">Reject manual receipt</button></form>
+<?php endif; ?>
+<?php if($order['payment_method']==='Cash on Delivery'): ?>
+<div class="form-group"><strong>Cash on Delivery collection</strong><p class="muted">Record payment only after cash has been collected. This does not change delivery status and is separate from manual receipt approval.</p></div>
+<?php if($order['payment_status']==='Pending'): ?>
+<form method="post" class="admin-actions"><input type="hidden" name="csrf" value="<?=e(csrf_token())?>"><button class="btn btn-outline" name="action" value="collect_cod_payment">Record COD collection</button></form>
+<?php else: ?><p class="muted">Collection is available only while payment is Pending.</p><?php endif; ?>
+<?php endif; ?>
+<form method="post" class="admin-actions"><input type="hidden" name="csrf" value="<?=e(csrf_token())?>"><button class="btn btn-outline" name="action" value="delivered">Mark delivered</button></form>
+<?php endif; ?>
+</aside></div>
+<section class="panel"><h2>Payment audit history</h2><?php if(!$auditHistory): ?><p class="muted">No payment events recorded.</p><?php else: ?><div class="table-wrap"><table><thead><tr><th>Date</th><th>Event</th><th>Previous</th><th>New</th><th>Actor</th><th>Reference / reason</th></tr></thead><tbody><?php foreach($auditHistory as $a): ?><tr><td><?=e(date('d M Y H:i',strtotime($a['event_at'])))?></td><td><?=e($a['event_type'])?></td><td><?=e($a['previous_payment_status']??'-')?></td><td><?=e($a['new_payment_status']??'-')?></td><td><?=e($a['actor_type'])?><?= $a['actor_id']?' #'.$a['actor_id']:'' ?></td><td><?=e($a['transaction_reference_id']?$a['transaction_reference_id']:$a['rejection_reason'])?></td></tr><?php endforeach; ?></tbody></table></div><?php endif; ?></section>
 <?php require 'includes/footer.php'; ?>

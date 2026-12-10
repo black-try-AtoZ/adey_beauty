@@ -1,2 +1,2 @@
 <?php require_once __DIR__.'/../functions.php';require_admin();$pageTitle=$pageTitle??'Admin | Adey Beauty';$rootPrefix='../';$assetPrefix='../';$pageCss='admin.css';require __DIR__.'/../includes/header.php';?>
-<div class="admin-nav"><a href="index.php">Dashboard</a><a href="products.php">Products</a><a href="orders.php">Orders</a><a href="users.php">Users</a><a href="../index.php">View store</a></div>
+<div class="admin-nav"><a href="index.php">Dashboard</a><a href="products.php">Products</a><a href="orders.php">Orders</a><a href="payments.php">Payment settings</a><a href="users.php">Users</a><a href="../index.php">View store</a></div>

@@ -24,3 +24,4 @@
 </header>
 <main class="container">
 <?php show_flash(); ?>
+<div id="cart-notice" class="alert" role="status" aria-live="polite" hidden></div>

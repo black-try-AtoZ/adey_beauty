@@ -1,0 +1,785 @@
+<?php
+
+class ChapaException extends RuntimeException {}
+class ChapaVerificationException extends ChapaException {}
+
+function chapa_test_mode() {
+    return getenv('CHAPA_MODE') === 'test';
+}
+
+function chapa_configured() {
+    $secret = getenv('CHAPA_TEST_SECRET_KEY');
+    $webhookSecret = getenv('CHAPA_WEBHOOK_SECRET');
+    return chapa_test_mode()
+        && is_string($secret) && trim($secret) !== ''
+        && is_string($webhookSecret) && trim($webhookSecret) !== '';
+}
+
+function chapa_amount_minor($amount) {
+    if (is_float($amount)) {
+        if (!is_finite($amount)) {
+            throw new ChapaException('The order total is invalid for Chapa.');
+        }
+        $amount = json_encode($amount, JSON_PRESERVE_ZERO_FRACTION);
+    }
+    if (!is_string($amount) && !is_int($amount)) {
+        throw new ChapaException('The order total is invalid for Chapa.');
+    }
+    $amount = (string)$amount;
+    if (!preg_match('/\A([0-9]+)(?:\.([0-9]{1,2}))?\z/', $amount, $matches)) {
+        throw new ChapaException('The order total is invalid for Chapa.');
+    }
+    $whole = (int)$matches[1];
+    $fraction = (int)str_pad($matches[2] ?? '', 2, '0');
+    if ($whole > intdiv(PHP_INT_MAX - $fraction, 100)) {
+        throw new ChapaException('The order total is outside Chapa limits.');
+    }
+    $minor = ($whole * 100) + $fraction;
+    if ($minor < 100) {
+        throw new ChapaException('Chapa payments must be at least ETB 1.00.');
+    }
+    return $minor;
+}
+
+function chapa_amount_api_value($amountMinor) {
+    if (!is_int($amountMinor) || $amountMinor < 100) {
+        throw new ChapaException('The order total is invalid for Chapa.');
+    }
+    $whole = intdiv($amountMinor, 100);
+    $fraction = $amountMinor % 100;
+    return $fraction === 0
+        ? $whole
+        : $whole . '.' . str_pad((string)$fraction, 2, '0', STR_PAD_LEFT);
+}
+
+function chapa_phone_number($phone) {
+    $phone = preg_replace('/[\s().-]+/', '', trim((string)$phone));
+    if (preg_match('/\A0[79][0-9]{8}\z/', $phone)) {
+        return $phone;
+    }
+    if (preg_match('/\A[79][0-9]{8}\z/', $phone)) {
+        return '0' . $phone;
+    }
+    if (preg_match('/\A\+251([79][0-9]{8})\z/', $phone, $matches)) {
+        return '0' . $matches[1];
+    }
+    return null;
+}
+
+function chapa_new_merchant_reference() {
+    return 'A' . strtoupper(bin2hex(random_bytes(9)));
+}
+
+function chapa_new_idempotency_key() {
+    return bin2hex(random_bytes(32));
+}
+
+function chapa_app_url() {
+    $url = trim((string)getenv('APP_URL'));
+    $parts = $url === '' ? false : parse_url($url);
+    if (!is_array($parts)
+        || !in_array($parts['scheme'] ?? '', ['https', 'http'], true)
+        || empty($parts['host'])
+        || isset($parts['user'])
+        || isset($parts['pass'])
+        || isset($parts['query'])
+        || isset($parts['fragment'])) {
+        throw new ChapaException('Chapa Test Mode is unavailable because the application URL is not configured.');
+    }
+    $host = strtolower($parts['host']);
+    $isLocal = in_array($host, ['localhost', '127.0.0.1', '::1'], true);
+    if (($parts['scheme'] !== 'https') && !($isLocal && in_array(getenv('APP_ENV'), ['development', 'test'], true))) {
+        throw new ChapaException('Chapa requires an HTTPS application URL.');
+    }
+    return rtrim($url, '/');
+}
+
+function chapa_checkout_available() {
+    if (!chapa_configured()) {
+        return false;
+    }
+    try {
+        chapa_app_url();
+        return true;
+    } catch (ChapaException $e) {
+        return false;
+    }
+}
+
+function chapa_api_base_url() {
+    $base = 'https://api.chapa.co';
+    if (getenv('APP_ENV') === 'test') {
+        $testBase = getenv('CHAPA_TEST_API_BASE_URL');
+        if ($testBase !== false && $testBase !== '') {
+            $parts = parse_url($testBase);
+            if (!is_array($parts)
+                || !in_array($parts['scheme'] ?? '', ['http', 'https'], true)
+                || !in_array(strtolower($parts['host'] ?? ''), ['127.0.0.1', 'localhost', '::1'], true)
+                || isset($parts['user'])
+                || isset($parts['pass'])
+                || isset($parts['query'])
+                || isset($parts['fragment'])) {
+                throw new ChapaException('The test Chapa endpoint must use loopback.');
+            }
+            $base = rtrim($testBase, '/');
+        }
+    }
+    return $base;
+}
+
+function chapa_stream_transport($method, $url, array $headers, $body = null) {
+    $headerLines = [];
+    foreach ($headers as $name => $value) {
+        $headerLines[] = $name . ': ' . $value;
+    }
+    $options = [
+        'http' => [
+            'method' => $method,
+            'header' => implode("\r\n", $headerLines),
+            'timeout' => 20,
+            'ignore_errors' => true,
+            'follow_location' => 0,
+            'max_redirects' => 0
+        ],
+        'ssl' => [
+            'verify_peer' => true,
+            'verify_peer_name' => true
+        ]
+    ];
+    if ($body !== null) {
+        $options['http']['content'] = $body;
+    }
+    $context = stream_context_create($options);
+    $responseBody = @file_get_contents($url, false, $context);
+    $status = 0;
+    foreach ($http_response_header ?? [] as $line) {
+        if (preg_match('/\AHTTP\/\S+\s+([0-9]{3})/', $line, $matches)) {
+            $status = (int)$matches[1];
+        }
+    }
+    if ($responseBody === false || $status === 0) {
+        throw new ChapaException('Chapa could not be reached. Please try again.');
+    }
+    return ['status' => $status, 'body' => $responseBody];
+}
+
+function chapa_api_request($method, $path, ?array $payload = null, $idempotencyKey = null, $transport = null) {
+    if (!chapa_configured()) {
+        throw new ChapaException('Chapa Test Mode is not configured.');
+    }
+    $headers = [
+        'Authorization' => 'Bearer ' . trim((string)getenv('CHAPA_TEST_SECRET_KEY')),
+        'Accept' => 'application/json'
+    ];
+    $body = null;
+    if ($payload !== null) {
+        $headers['Content-Type'] = 'application/json';
+        $body = json_encode($payload, JSON_UNESCAPED_SLASHES);
+        if (!is_string($body)) {
+            throw new ChapaException('The Chapa payment request could not be prepared.');
+        }
+    }
+    if ($idempotencyKey !== null) {
+        if (!preg_match('/\A[a-f0-9]{64}\z/', $idempotencyKey)) {
+            throw new ChapaException('The Chapa idempotency key is invalid.');
+        }
+        $headers['Idempotency-Key'] = $idempotencyKey;
+    }
+
+    $transport = $transport ?? 'chapa_stream_transport';
+    $response = $transport(
+        $method,
+        chapa_api_base_url() . $path,
+        $headers,
+        $body
+    );
+    if (!is_array($response)
+        || !isset($response['status'], $response['body'])
+        || !is_string($response['body'])) {
+        throw new ChapaException('Chapa returned an invalid response.');
+    }
+    $decoded = json_decode($response['body'], true);
+    if (!is_array($decoded) || (int)$response['status'] < 200 || (int)$response['status'] >= 300) {
+        throw new ChapaException('Chapa could not complete the payment request.');
+    }
+    return $decoded;
+}
+
+function chapa_validate_checkout_url($url) {
+    $parts = parse_url((string)$url);
+    if (!is_array($parts)
+        || ($parts['scheme'] ?? '') !== 'https'
+        || empty($parts['host'])
+        || isset($parts['user'])
+        || isset($parts['pass'])) {
+        throw new ChapaException('Chapa returned an invalid checkout address.');
+    }
+    if (strtolower($parts['host']) !== 'checkout.chapa.co'
+        || !str_starts_with($parts['path'] ?? '', '/checkout/payment/')) {
+        throw new ChapaException('Chapa returned an unrecognized checkout address.');
+    }
+    return (string)$url;
+}
+
+function chapa_initialize_payment(array $payload, $idempotencyKey, $transport = null) {
+    $requiredFields = ['email', 'first_name', 'last_name', 'tx_ref', 'callback_url', 'return_url'];
+    foreach ($requiredFields as $field) {
+        if (!is_string($payload[$field] ?? null) || trim($payload[$field]) === '') {
+            throw new ChapaException('The Chapa payment details are invalid.');
+        }
+    }
+    try {
+        $amountMinor = chapa_amount_minor($payload['amount'] ?? null);
+    } catch (ChapaException $e) {
+        throw new ChapaException('The Chapa payment details are invalid.');
+    }
+    if (($payload['currency'] ?? null) !== 'ETB'
+        || strlen($payload['tx_ref']) > 20
+        || !filter_var($payload['email'], FILTER_VALIDATE_EMAIL)
+        || (isset($payload['phone_number']) && chapa_phone_number($payload['phone_number']) !== $payload['phone_number'])) {
+        throw new ChapaException('The Chapa payment details are invalid.');
+    }
+    $response = chapa_api_request(
+        'POST',
+        '/v1/transaction/initialize',
+        $payload,
+        $idempotencyKey,
+        $transport
+    );
+    if (($response['status'] ?? '') !== 'success'
+        || !is_array($response['data'] ?? null)
+        || !is_string($response['data']['checkout_url'] ?? null)) {
+        throw new ChapaException('Chapa could not initialize this payment.');
+    }
+    $checkoutUrl = chapa_validate_checkout_url($response['data']['checkout_url']);
+    $reference = $response['data']['reference'] ?? null;
+    if ($reference !== null
+        && (!is_string($reference) || $reference === '' || strlen($reference) > 255)) {
+        throw new ChapaException('Chapa returned an invalid payment reference.');
+    }
+    return [
+        'checkout_url' => $checkoutUrl,
+        'chapa_reference' => $reference
+    ];
+}
+
+function chapa_verify_payment($reference, $transport = null) {
+    if (!is_string($reference) || $reference === '' || strlen($reference) > 255) {
+        throw new ChapaException('The Chapa payment reference is invalid.');
+    }
+    return chapa_api_request(
+        'GET',
+        '/v1/transaction/verify/' . rawurlencode($reference),
+        null,
+        null,
+        $transport
+    );
+}
+
+function chapa_validate_verification(array $response, array $attempt) {
+    if (!is_string($response['status'] ?? null)
+        || strtolower($response['status']) !== 'success'
+        || !is_array($response['data'] ?? null)) {
+        throw new ChapaVerificationException('invalid_response');
+    }
+    $data = $response['data'];
+    $expectedMode = $attempt['mode'] ?? null;
+    if ($expectedMode !== 'test' || !chapa_test_mode()) {
+        throw new ChapaVerificationException('mode_mismatch');
+    }
+    if (isset($data['mode'])
+        && (!is_string($data['mode']) || strtolower($data['mode']) !== $expectedMode)) {
+        throw new ChapaVerificationException('mode_mismatch');
+    }
+    if (!is_string($data['tx_ref'] ?? null)
+        || !hash_equals((string)$attempt['merchant_reference'], $data['tx_ref'])) {
+        throw new ChapaVerificationException('merchant_reference_mismatch');
+    }
+    if (isset($attempt['total_price'])) {
+        try {
+            $expectedAmount = chapa_amount_minor((string)$attempt['total_price']);
+        } catch (ChapaException $e) {
+            throw new ChapaVerificationException('expected_amount_mismatch');
+        }
+        if ($expectedAmount !== (int)$attempt['amount_minor']) {
+            throw new ChapaVerificationException('expected_amount_mismatch');
+        }
+    }
+    try {
+        $verifiedAmount = chapa_amount_minor($data['amount'] ?? null);
+    } catch (ChapaException $e) {
+        throw new ChapaVerificationException('amount_mismatch');
+    }
+    if ($verifiedAmount !== (int)$attempt['amount_minor']) {
+        throw new ChapaVerificationException('amount_mismatch');
+    }
+    if (!is_string($data['currency'] ?? null)
+        || $data['currency'] !== 'ETB'
+        || ($attempt['currency'] ?? null) !== 'ETB') {
+        throw new ChapaVerificationException('currency_mismatch');
+    }
+    $providerReference = $data['reference'] ?? null;
+    if (!is_string($providerReference) || $providerReference === '' || strlen($providerReference) > 255) {
+        throw new ChapaVerificationException('payment_reference_mismatch');
+    }
+    if (is_string($attempt['chapa_reference'] ?? null)
+        && $attempt['chapa_reference'] !== ''
+        && !hash_equals($attempt['chapa_reference'], $providerReference)) {
+        throw new ChapaVerificationException('payment_reference_mismatch');
+    }
+
+    $providerStatus = is_string($data['status'] ?? null) ? strtoupper($data['status']) : '';
+    $knownStatuses = ['SUCCESS', 'PENDING', 'FAILED', 'CANCELLED', 'INCOMPLETE', 'BLOCKED', 'AUTH_NEEDED'];
+    return [
+        'status' => in_array($providerStatus, $knownStatuses, true) ? $providerStatus : 'UNKNOWN',
+        'chapa_reference' => $providerReference
+    ];
+}
+
+function chapa_valid_webhook_signature($rawBody, $signature, $secret = null) {
+    $secret = $secret ?? (string)getenv('CHAPA_WEBHOOK_SECRET');
+    if (!is_string($rawBody)
+        || !is_string($signature)
+        || $secret === ''
+        || !preg_match('/\A[a-f0-9]{64}\z/', $signature)) {
+        return false;
+    }
+    return hash_equals(hash_hmac('sha256', $rawBody, $secret), $signature);
+}
+
+function chapa_valid_webhook_headers($rawBody, array $headers, $secret = null) {
+    $secret = $secret ?? (string)getenv('CHAPA_WEBHOOK_SECRET');
+    if (!is_string($rawBody) || $rawBody === '' || !is_string($secret) || $secret === '') {
+        return false;
+    }
+    foreach ($headers as $name => $signature) {
+        if (!is_string($signature)) {
+            continue;
+        }
+        $name = strtolower(str_replace('_', '-', preg_replace('/\AHTTP_/', '', (string)$name)));
+        if ($name === 'chapa-signature') {
+            $expected = hash_hmac('sha256', $secret, $secret);
+        } elseif ($name === 'x-chapa-signature') {
+            $expected = hash_hmac('sha256', $rawBody, $secret);
+        } else {
+            continue;
+        }
+        if (hash_equals($expected, $signature)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function chapa_retryable_attempt_status($status) {
+    return in_array($status, ['FAILED', 'CANCELLED', 'INCOMPLETE', 'BLOCKED', 'INITIALIZATION_FAILED'], true);
+}
+
+function chapa_attempt_reuses_idempotency_key($status) {
+    return in_array($status, ['INITIALIZING', 'INITIALIZATION_FAILED', 'PENDING'], true);
+}
+
+function chapa_customer_owns_order($orderUserId, $customerUserId) {
+    return (int)$orderUserId > 0 && (int)$orderUserId === (int)$customerUserId;
+}
+
+function chapa_order_payment_state($status) {
+    switch ($status) {
+        case 'SUCCESS':
+            return 'Paid';
+        case 'FAILED':
+        case 'BLOCKED':
+            return 'Failed';
+        case 'CANCELLED':
+            return 'Cancelled';
+        case 'INCOMPLETE':
+            return 'Incomplete';
+        case 'PENDING':
+        case 'AUTH_NEEDED':
+        case 'UNKNOWN':
+        default:
+            return 'Pending';
+    }
+}
+
+function chapa_attempt_by_id($attemptId) {
+    $stmt = db()->prepare(
+        'SELECT a.*,o.user_id AS order_user_id,o.payment_method,o.payment_status AS order_payment_status,
+                o.total_price
+         FROM chapa_payment_attempts a
+         JOIN orders o ON o.id=a.order_id
+         WHERE a.id=?'
+    );
+    $stmt->execute([(int)$attemptId]);
+    return $stmt->fetch() ?: null;
+}
+
+function chapa_start_checkout($orderId, $userId) {
+    if (!chapa_checkout_available()) {
+        throw new PaymentWorkflowException('Chapa Test Mode is unavailable. Please choose another payment method or contact the store.');
+    }
+    $returnBase = chapa_app_url();
+    $attempt = null;
+    $checkoutUrl = null;
+    $shouldInitialize = false;
+
+    try {
+        db()->beginTransaction();
+        $orderStmt = db()->prepare(
+            'SELECT o.*,u.name,u.email
+             FROM orders o JOIN users u ON u.id=o.user_id
+             WHERE o.id=? FOR UPDATE'
+        );
+        $orderStmt->execute([(int)$orderId]);
+        $order = $orderStmt->fetch();
+        if (!$order || !chapa_customer_owns_order($order['user_id'], $userId)) {
+            throw new PaymentWorkflowException('Order not found.');
+        }
+        if ($order['payment_method'] !== 'Chapa') {
+            throw new PaymentWorkflowException('This order does not use Chapa.');
+        }
+        if ($order['payment_status'] === 'Paid') {
+            throw new PaymentWorkflowException('This order has already been paid.');
+        }
+        $amountMinor = chapa_amount_minor($order['total_price']);
+        $latestStmt = db()->prepare(
+            'SELECT * FROM chapa_payment_attempts WHERE order_id=? ORDER BY id DESC LIMIT 1 FOR UPDATE'
+        );
+        $latestStmt->execute([(int)$orderId]);
+        $latest = $latestStmt->fetch() ?: null;
+
+        if ($latest && chapa_attempt_reuses_idempotency_key($latest['status'])) {
+            $checkoutUrl = $latest['checkout_url'];
+            if (!$checkoutUrl) {
+                $age = time() - strtotime($latest['updated_at']);
+                if ($latest['status'] === 'INITIALIZING' && $age < 120) {
+                    db()->commit();
+                    throw new PaymentWorkflowException('Your payment session is being prepared. Please wait a moment and try again.');
+                }
+                $reset = db()->prepare(
+                    "UPDATE chapa_payment_attempts SET status='INITIALIZING',updated_at=NOW() WHERE id=?"
+                );
+                $reset->execute([(int)$latest['id']]);
+                $latest['status'] = 'INITIALIZING';
+                $shouldInitialize = true;
+            }
+            $attempt = $latest;
+        } elseif ($latest && in_array($latest['status'], ['UNKNOWN', 'VERIFICATION_MISMATCH'], true)) {
+            throw new PaymentWorkflowException('We cannot safely start another payment until this attempt is verified. Please contact the store.');
+        } else {
+            $merchantReference = chapa_new_merchant_reference();
+            $idempotencyKey = chapa_new_idempotency_key();
+            $insert = db()->prepare(
+                "INSERT INTO chapa_payment_attempts
+                 (order_id,user_id,merchant_reference,idempotency_key,amount_minor,currency,mode,status)
+                 VALUES(?,?,?,?,?,'ETB','test','INITIALIZING')"
+            );
+            $insert->execute([
+                (int)$orderId,
+                (int)$userId,
+                $merchantReference,
+                $idempotencyKey,
+                $amountMinor
+            ]);
+            $attempt = [
+                'id' => (int)db()->lastInsertId(),
+                'order_id' => (int)$orderId,
+                'user_id' => (int)$userId,
+                'merchant_reference' => $merchantReference,
+                'idempotency_key' => $idempotencyKey,
+                'amount_minor' => $amountMinor,
+                'currency' => 'ETB',
+                'mode' => 'test',
+                'status' => 'INITIALIZING',
+                'chapa_reference' => null
+            ];
+            if ($order['payment_status'] !== 'Pending') {
+                $resetOrder = db()->prepare(
+                    "UPDATE orders SET payment_status='Pending' WHERE id=? AND payment_status<>'Paid'"
+                );
+                $resetOrder->execute([(int)$orderId]);
+            }
+            add_payment_audit(
+                (int)$orderId,
+                $latest ? 'chapa_retry_started' : 'chapa_payment_initiated',
+                $order['payment_status'],
+                'Pending',
+                'customer',
+                (int)$userId,
+                $merchantReference,
+                null,
+                ['amount_minor' => $amountMinor, 'currency' => 'ETB', 'mode' => 'test']
+            );
+            $shouldInitialize = true;
+        }
+        db()->commit();
+    } catch (Throwable $e) {
+        if (db()->inTransaction()) db()->rollBack();
+        if ($e instanceof PaymentWorkflowException) throw $e;
+        error_log('Chapa checkout preparation failed.');
+        throw new PaymentWorkflowException('Unable to prepare Chapa checkout. Please try again.');
+    }
+
+    if ($checkoutUrl) {
+        return chapa_validate_checkout_url($checkoutUrl);
+    }
+    if (!$shouldInitialize || !$attempt) {
+        throw new PaymentWorkflowException('Your payment is still being prepared. Please wait and check the order status.');
+    }
+
+    $firstLast = preg_split('/\s+/', trim((string)$order['name']), 2) ?: [];
+    $payload = [
+        'amount' => chapa_amount_api_value((int)$attempt['amount_minor']),
+        'currency' => 'ETB',
+        'email' => (string)$order['email'],
+        'first_name' => $firstLast[0] ?? '',
+        'last_name' => $firstLast[1] ?? '',
+        'tx_ref' => $attempt['merchant_reference'],
+        'callback_url' => $returnBase . '/chapa_webhook.php',
+        'return_url' => $returnBase . '/chapa_return.php?ref=' . rawurlencode($attempt['merchant_reference'])
+    ];
+    $phoneNumber = chapa_phone_number($order['phone']);
+    if ($phoneNumber !== null) {
+        $payload['phone_number'] = $phoneNumber;
+    }
+
+    try {
+        $initialized = chapa_initialize_payment(
+            $payload,
+            $attempt['idempotency_key']
+        );
+        db()->beginTransaction();
+        $lock = db()->prepare('SELECT status FROM chapa_payment_attempts WHERE id=? FOR UPDATE');
+        $lock->execute([(int)$attempt['id']]);
+        $currentStatus = $lock->fetchColumn();
+        if ($currentStatus !== 'SUCCESS') {
+            $update = db()->prepare(
+                "UPDATE chapa_payment_attempts
+                 SET status='PENDING',chapa_reference=?,checkout_url=?,updated_at=NOW()
+                 WHERE id=?"
+            );
+            $update->execute([
+                $initialized['chapa_reference'],
+                $initialized['checkout_url'],
+                (int)$attempt['id']
+            ]);
+            add_payment_audit(
+                (int)$orderId,
+                'chapa_initialized',
+                'Pending',
+                'Pending',
+                'system',
+                null,
+                $attempt['merchant_reference'],
+                null,
+                ['chapa_reference' => $initialized['chapa_reference']]
+            );
+        }
+        db()->commit();
+        return $initialized['checkout_url'];
+    } catch (Throwable $e) {
+        if (db()->inTransaction()) db()->rollBack();
+        try {
+            db()->beginTransaction();
+            $update = db()->prepare(
+                "UPDATE chapa_payment_attempts SET status='INITIALIZATION_FAILED',updated_at=NOW()
+                 WHERE id=? AND status='INITIALIZING'"
+            );
+            $update->execute([(int)$attempt['id']]);
+            if ($update->rowCount() === 1) {
+                add_payment_audit(
+                    (int)$orderId,
+                    'chapa_initialization_failed',
+                    'Pending',
+                    'Pending',
+                    'system',
+                    null,
+                    $attempt['merchant_reference'],
+                    'Chapa initialization was not confirmed.',
+                    ['mode' => 'test']
+                );
+            }
+            db()->commit();
+        } catch (Throwable $storeError) {
+            if (db()->inTransaction()) db()->rollBack();
+            error_log('Chapa initialization failure could not be recorded.');
+        }
+        if ($e instanceof PaymentWorkflowException) throw $e;
+        error_log('Chapa payment initialization failed.');
+        throw new PaymentWorkflowException('Chapa could not start this payment. You can safely retry from your order.');
+    }
+}
+
+function chapa_record_webhook_event($bodyHash, $merchantReference, $eventType, $result) {
+    $stmt = db()->prepare(
+        'INSERT IGNORE INTO chapa_webhook_events
+         (payload_sha256,merchant_reference,event_type,processing_result,processed_at)
+         VALUES(?,?,?,?,NOW())'
+    );
+    $stmt->execute([$bodyHash, $merchantReference, $eventType, $result]);
+    return $stmt->rowCount() === 1;
+}
+
+function chapa_apply_verification(array $attemptSnapshot, array $verification, $webhook = null) {
+    $normalized = null;
+    $verificationError = null;
+    try {
+        $normalized = chapa_validate_verification($verification, $attemptSnapshot);
+    } catch (ChapaVerificationException $e) {
+        $verificationError = $e->getMessage();
+        $normalized = [
+            'status' => 'VERIFICATION_MISMATCH',
+            'chapa_reference' => $attemptSnapshot['chapa_reference'] ?? null
+        ];
+    }
+
+    try {
+        db()->beginTransaction();
+        if (is_array($webhook)) {
+            $inserted = chapa_record_webhook_event(
+                $webhook['body_hash'],
+                $attemptSnapshot['merchant_reference'],
+                $webhook['event_type'],
+                'verified'
+            );
+            if (!$inserted) {
+                db()->commit();
+                return ['duplicate' => true, 'status' => $attemptSnapshot['status']];
+            }
+        }
+
+        $orderLock = db()->prepare(
+            'SELECT user_id,payment_status,total_price,payment_method FROM orders WHERE id=? FOR UPDATE'
+        );
+        $orderLock->execute([(int)$attemptSnapshot['order_id']]);
+        $lockedOrder = $orderLock->fetch();
+        $lock = db()->prepare('SELECT * FROM chapa_payment_attempts WHERE id=? FOR UPDATE');
+        $lock->execute([(int)$attemptSnapshot['id']]);
+        $attempt = $lock->fetch();
+        if (!$attempt
+            || !$lockedOrder
+            || (int)$attempt['order_id'] !== (int)$attemptSnapshot['order_id']
+            || $lockedOrder['payment_method'] !== 'Chapa') {
+            throw new PaymentWorkflowException('The Chapa payment attempt could not be found.');
+        }
+        if ($normalized['status'] !== 'VERIFICATION_MISMATCH') {
+            try {
+                if (!chapa_customer_owns_order($lockedOrder['user_id'], $attempt['user_id'])
+                    || !hash_equals($attempt['merchant_reference'], $attemptSnapshot['merchant_reference'])
+                    || $attempt['currency'] !== 'ETB'
+                    || chapa_amount_minor((string)$lockedOrder['total_price']) !== (int)$attempt['amount_minor']) {
+                    throw new ChapaVerificationException('expected_order_mismatch');
+                }
+            } catch (ChapaException $e) {
+                $normalized['status'] = 'VERIFICATION_MISMATCH';
+                $verificationError = $e->getMessage() === 'expected_order_mismatch'
+                    ? $e->getMessage()
+                    : 'expected_amount_mismatch';
+            }
+        }
+        $previousAttemptStatus = $attempt['status'];
+        $previousOrderStatus = $lockedOrder['payment_status'];
+        $terminalSuccessPreserved = $previousAttemptStatus === 'SUCCESS'
+            && $normalized['status'] !== 'SUCCESS';
+        $newAttemptStatus = $previousAttemptStatus === 'SUCCESS'
+            ? 'SUCCESS'
+            : $normalized['status'];
+        $newOrderStatus = $previousOrderStatus;
+        $latest = db()->prepare('SELECT id FROM chapa_payment_attempts WHERE order_id=? ORDER BY id DESC LIMIT 1');
+        $latest->execute([(int)$attempt['order_id']]);
+        $latestAttemptId = (int)$latest->fetchColumn();
+
+        if ($previousAttemptStatus !== 'SUCCESS') {
+            $updateAttempt = db()->prepare(
+                "UPDATE chapa_payment_attempts
+                 SET status=?,chapa_reference=COALESCE(?,chapa_reference),updated_at=NOW()
+                 WHERE id=? AND status<>'SUCCESS'"
+            );
+            $updateAttempt->execute([
+                $newAttemptStatus,
+                $normalized['chapa_reference'],
+                (int)$attempt['id']
+            ]);
+        }
+
+        if ($newAttemptStatus === 'SUCCESS') {
+            if ($previousOrderStatus !== 'Paid') {
+                $paid = db()->prepare(
+                    "UPDATE orders SET payment_status='Paid',paid_at=NOW(),transaction_reference=?
+                     WHERE id=? AND payment_method='Chapa' AND payment_status<>'Paid'"
+                );
+                $paid->execute([$attempt['merchant_reference'], (int)$attempt['order_id']]);
+                if ($paid->rowCount() === 1) {
+                    $newOrderStatus = 'Paid';
+                }
+            }
+        } elseif ($newAttemptStatus !== 'VERIFICATION_MISMATCH'
+            && $previousOrderStatus !== 'Paid'
+            && $latestAttemptId === (int)$attempt['id']) {
+            $newOrderStatus = chapa_order_payment_state($newAttemptStatus);
+            if ($newOrderStatus !== $previousOrderStatus) {
+                $updateOrder = db()->prepare(
+                    'UPDATE orders SET payment_status=? WHERE id=? AND payment_status<>?'
+                );
+                $updateOrder->execute([
+                    $newOrderStatus,
+                    (int)$attempt['order_id'],
+                    'Paid'
+                ]);
+            }
+        }
+
+        if ($newAttemptStatus !== $previousAttemptStatus
+            || $newOrderStatus !== $previousOrderStatus
+            || $terminalSuccessPreserved) {
+            if ($terminalSuccessPreserved) {
+                $event = 'chapa_terminal_success_preserved';
+            } elseif ($newAttemptStatus === 'SUCCESS' && $previousOrderStatus === 'Paid') {
+                $event = 'chapa_additional_success';
+            } elseif ($newAttemptStatus === 'SUCCESS') {
+                $event = 'chapa_verification_succeeded';
+            } elseif ($newAttemptStatus === 'VERIFICATION_MISMATCH') {
+                $event = 'chapa_verification_mismatch';
+            } elseif (in_array($newAttemptStatus, ['FAILED', 'CANCELLED', 'INCOMPLETE', 'BLOCKED'], true)) {
+                $event = 'chapa_verification_failed';
+            } else {
+                $event = 'chapa_verification_pending';
+            }
+            add_payment_audit(
+                (int)$attempt['order_id'],
+                $event,
+                $previousOrderStatus,
+                $newOrderStatus,
+                'system',
+                null,
+                $attempt['merchant_reference'],
+                $verificationError,
+                [
+                    'attempt_id' => (int)$attempt['id'],
+                    'attempt_status' => $newAttemptStatus,
+                    'reported_status' => $normalized['status'],
+                    'amount_minor' => (int)$attempt['amount_minor'],
+                    'currency' => $attempt['currency'],
+                    'mode' => $attempt['mode']
+                ]
+            );
+        }
+        if (is_array($webhook)) {
+            $resultUpdate = db()->prepare(
+                'UPDATE chapa_webhook_events SET processing_result=?,processed_at=NOW()
+                 WHERE payload_sha256=?'
+            );
+            $resultUpdate->execute([$newAttemptStatus, $webhook['body_hash']]);
+        }
+        db()->commit();
+        return [
+            'duplicate' => false,
+            'status' => $newAttemptStatus,
+            'order_status' => $newOrderStatus,
+            'verification_error' => $verificationError
+        ];
+    } catch (Throwable $e) {
+        if (db()->inTransaction()) db()->rollBack();
+        throw $e;
+    }
+}

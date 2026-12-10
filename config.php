@@ -1,10 +1,55 @@
 <?php
 
-define('DB_HOST', getenv('DB_HOST') ?: 'localhost');
-define('DB_PORT', getenv('DB_PORT') ?: '3306');
-define('DB_NAME', getenv('DB_NAME') ?: 'adey_beauty');
-define('DB_USER', getenv('DB_USER') ?: 'root');
-define('DB_PASS', getenv('DB_PASS') ?: '');
+$appEnv = getenv('APP_ENV') ?: 'development';
+$isProduction = $appEnv === 'production';
+$localDefaults = [
+    'DB_HOST' => 'localhost',
+    'DB_PORT' => '3306',
+    'DB_NAME' => 'adey_beauty',
+    'DB_USER' => 'root',
+    'DB_PASS' => '',
+];
+$dbSettings = [];
+$missingSettings = [];
+
+foreach (array_keys($localDefaults) as $name) {
+    $value = getenv($name);
+    if ($value === false) {
+        if ($isProduction) {
+            $missingSettings[] = $name;
+            continue;
+        }
+        $value = $localDefaults[$name];
+    }
+    if ($isProduction && $value === '') {
+        $missingSettings[] = $name;
+        continue;
+    }
+    $dbSettings[$name] = $value;
+}
+
+$configurationFailure = static function () {
+    error_log('Application configuration error.');
+    http_response_code(500);
+    exit('Application configuration error. Please contact the administrator.');
+};
+
+if ($missingSettings) {
+    $configurationFailure();
+}
+
+$dbPort = filter_var($dbSettings['DB_PORT'], FILTER_VALIDATE_INT, [
+    'options' => ['min_range' => 1, 'max_range' => 65535],
+]);
+if ($dbPort === false) {
+    $configurationFailure();
+}
+
+define('DB_HOST', $dbSettings['DB_HOST']);
+define('DB_PORT', (string)$dbPort);
+define('DB_NAME', $dbSettings['DB_NAME']);
+define('DB_USER', $dbSettings['DB_USER']);
+define('DB_PASS', $dbSettings['DB_PASS']);
 
 if (session_status() === PHP_SESSION_NONE) {
     session_start();
@@ -18,11 +63,19 @@ try {
         PDO::ATTR_EMULATE_PREPARES => false
     ];
 
-    if (!in_array(DB_HOST, ['localhost', '127.0.0.1'])) {
+    if ($isProduction || !in_array(DB_HOST, ['localhost', '127.0.0.1'], true)) {
+        $sslCa = getenv('DB_SSL_CA');
+        if ($sslCa === false || $sslCa === '') {
+            $locations = function_exists('openssl_get_cert_locations')
+                ? openssl_get_cert_locations()
+                : [];
+            $sslCa = $locations['default_cert_file'] ?? '';
+        }
+        if (!is_string($sslCa) || $sslCa === '' || !is_readable($sslCa)) {
+            $configurationFailure();
+        }
 
-        $options[PDO::MYSQL_ATTR_SSL_CA] =
-            '/etc/ssl/certs/ca-certificates.crt';
-
+        $options[PDO::MYSQL_ATTR_SSL_CA] = $sslCa;
         $options[PDO::MYSQL_ATTR_SSL_VERIFY_SERVER_CERT] = true;
     }
 
@@ -38,7 +91,7 @@ try {
 
 } catch (PDOException $e) {
 
-    error_log('Database connection error: ' . $e->getMessage());
+    error_log('Database connection failed.');
 
     http_response_code(500);
 
