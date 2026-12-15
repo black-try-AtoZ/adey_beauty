@@ -442,10 +442,12 @@ try {
     foreach ([
         ['https://checkout.chapa.global/CH0Vn2VASWCi', true],
         ['https://unexpected.example/host-token', false],
-        ['http://checkout.chapa.global/CH-1', false],
+        ['http://checkout.chapa.global/CH0Vn2VASWCi', false],
         ['https://checkout.chapa.global.evil.test/CH-1', false],
         ['https://checkout.chapa.global/query-path-token?redirect=private-query-value', false],
         ['https://checkout.chapa.global/segment-one/segment-two', false],
+        ['https://checkout.chapa.global/..', false],
+        ['https://checkout.chapa.global/encoded%2Freference', false],
         ['https://private-user:private-password@checkout.chapa.global/userinfo-token', false]
     ] as [$url, $valid]) {
         try {
@@ -463,9 +465,50 @@ try {
             && strpos($checkoutDiagnostics, 'path_matches_single_segment=false') !== false,
         'Checkout URL rejection diagnostics omitted parsed validation metadata.'
     );
+    assert_chapa_test(
+        strpos(
+            $checkoutDiagnostics,
+            'path_present=true path_length=13 path_segment_count=1 path_has_empty_segment=false'
+            . ' path_has_dot_segment=false path_uses_percent_encoding=false'
+            . ' path_contains_only_unreserved_characters=true final_segment_length=12'
+            . ' final_segment_matches_reference_pattern=true'
+        ) !== false,
+        'Single-segment checkout path metadata was incorrect.'
+    );
+    assert_chapa_test(
+        strpos(
+            $checkoutDiagnostics,
+            'path_present=true path_length=24 path_segment_count=2 path_has_empty_segment=false'
+            . ' path_has_dot_segment=false path_uses_percent_encoding=false'
+            . ' path_contains_only_unreserved_characters=true final_segment_length=11'
+            . ' final_segment_matches_reference_pattern=true'
+        ) !== false,
+        'Multi-segment checkout path metadata was incorrect.'
+    );
+    assert_chapa_test(
+        strpos(
+            $checkoutDiagnostics,
+            'path_present=true path_length=3 path_segment_count=1 path_has_empty_segment=false'
+            . ' path_has_dot_segment=true path_uses_percent_encoding=false'
+            . ' path_contains_only_unreserved_characters=true final_segment_length=2'
+            . ' final_segment_matches_reference_pattern=false'
+        ) !== false,
+        'Dot-segment checkout path metadata was incorrect.'
+    );
+    assert_chapa_test(
+        strpos(
+            $checkoutDiagnostics,
+            'path_present=true path_length=20 path_segment_count=1 path_has_empty_segment=false'
+            . ' path_has_dot_segment=false path_uses_percent_encoding=true'
+            . ' path_contains_only_unreserved_characters=false final_segment_length=19'
+            . ' final_segment_matches_reference_pattern=false'
+        ) !== false,
+        'Percent-encoded checkout path metadata was incorrect.'
+    );
     foreach ([
-        'host-token', 'query-path-token', 'private-query-value', 'segment-one', 'segment-two',
-        'private-user', 'private-password', 'userinfo-token'
+        'CH0Vn2VASWCi', 'host-token', 'query-path-token', 'private-query-value',
+        'segment-one', 'segment-two', 'encoded%2Freference', 'private-user',
+        'private-password', 'userinfo-token'
     ] as $sensitiveValue) {
         assert_chapa_test(
             strpos($checkoutDiagnostics, $sensitiveValue) === false,
