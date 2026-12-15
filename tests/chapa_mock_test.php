@@ -287,7 +287,14 @@ $transport = static function ($method, $url, $headers, $body) use (&$captured, $
         ])
     ];
 };
-$initialized = chapa_initialize_payment($payload, $idempotencyKey, $transport);
+$initializationPhases = [];
+$initialized = chapa_initialize_payment($payload, $idempotencyKey, $transport, static function ($phase) use (&$initializationPhases) {
+    $initializationPhases[] = $phase;
+});
+assert_chapa_test(
+    $initializationPhases === ['payment_method_validation', 'hosted_checkout_initialization'],
+    'Payment initialization did not report the validation and hosted checkout phases.'
+);
 assert_chapa_test(
     $captured[0][0] === 'GET'
         && $captured[0][1] === 'https://api.chapa.global/v2/payments/methods'
@@ -342,6 +349,83 @@ foreach ([
                 return ['status' => $failure['status'], 'body' => '{"status":"error","message":"private response"}'];
             });
     }, $failure['message']);
+}
+$diagnosticLog = tempnam(sys_get_temp_dir(), 'chapa_test_');
+assert_chapa_test(is_string($diagnosticLog), 'Could not create a temporary Chapa diagnostic log.');
+$previousErrorLog = ini_get('error_log');
+ini_set('error_log', $diagnosticLog);
+try {
+    expect_chapa_error(static function () use ($idempotencyKey) {
+        chapa_api_request(
+            'POST',
+            '/v2/payments/hosted',
+            ['amount' => 100, 'currency' => 'ETB'],
+            $idempotencyKey,
+            static function () {
+                return [
+                    'status' => 400,
+                    'body' => '{"status":"error","code":"INVALID_REQUEST","message":"Invalid payment amount"}'
+                ];
+            }
+        );
+    }, 'Chapa rejected the payment details.');
+    $httpDiagnostic = file_get_contents($diagnosticLog);
+    assert_chapa_test(
+        strpos($httpDiagnostic, 'method=POST path=/v2/payments/hosted status=400') !== false
+            && strpos($httpDiagnostic, 'provider_code=INVALID_REQUEST') !== false
+            && strpos($httpDiagnostic, 'provider_message="Invalid payment amount"') !== false,
+        'The HTTP failure diagnostic omitted safe request or provider details.'
+    );
+
+    file_put_contents($diagnosticLog, '');
+    expect_chapa_error(static function () use ($idempotencyKey) {
+        chapa_api_request(
+            'POST',
+            '/v2/payments/hosted',
+            ['amount' => 100, 'currency' => 'ETB'],
+            $idempotencyKey,
+            static function () {
+                return [
+                    'status' => 400,
+                    'body' => '{"status":"error","message":"Alice Example alice@example.com +251912345678 checkout.chapa.global/ref secret_private_key"}'
+                ];
+            }
+        );
+    }, 'Chapa rejected the payment details.');
+    $unsafeDiagnostic = file_get_contents($diagnosticLog);
+    foreach (['Alice Example', 'alice@example.com', '+251912345678', 'checkout.chapa.global/ref', 'secret_private_key'] as $sensitiveValue) {
+        assert_chapa_test(strpos($unsafeDiagnostic, $sensitiveValue) === false, 'An unsafe provider message appeared in diagnostics.');
+    }
+
+    file_put_contents($diagnosticLog, '');
+    try {
+        chapa_api_request(
+            'GET',
+            '/v2/payments/CH-PRIVATE-REFERENCE/verify',
+            null,
+            null,
+            static function () {
+                throw new RuntimeException('secret token and customer@example.com');
+            }
+        );
+        throw new RuntimeException('Expected Chapa transport failure.');
+    } catch (RuntimeException $e) {
+        assert_chapa_test($e->getMessage() === 'secret token and customer@example.com', 'The transport exception behavior changed.');
+    }
+    $transportDiagnostic = file_get_contents($diagnosticLog);
+    assert_chapa_test(
+        strpos($transportDiagnostic, 'method=GET path=/v2/payments/{reference}/verify exception=RuntimeException') !== false,
+        'The transport diagnostic omitted the safe method, path, or exception class.'
+    );
+    assert_chapa_test(
+        strpos($transportDiagnostic, 'secret token') === false
+            && strpos($transportDiagnostic, 'customer@example.com') === false
+            && strpos($transportDiagnostic, 'CH-PRIVATE-REFERENCE') === false,
+        'The transport diagnostic included sensitive exception or reference data.'
+    );
+} finally {
+    ini_set('error_log', $previousErrorLog);
+    unlink($diagnosticLog);
 }
 expect_chapa_error(static function () use ($idempotencyKey) {
     chapa_api_request('POST', '/v2/payments/hosted', ['amount' => 100, 'currency' => 'ETB'], $idempotencyKey,

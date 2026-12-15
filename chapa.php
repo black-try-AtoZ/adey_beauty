@@ -198,6 +198,75 @@ function chapa_http_error($status) {
     }
 }
 
+function chapa_diagnostic_api_path($path) {
+    if (in_array($path, ['/v2/payments/methods', '/v2/payments/hosted'], true)) {
+        return $path;
+    }
+    if (is_string($path) && preg_match('/\A\/v2\/payments\/[^\/]+\/verify\z/', $path)) {
+        return '/v2/payments/{reference}/verify';
+    }
+    return '/unknown';
+}
+
+function chapa_safe_provider_error_code(array $response) {
+    $error = is_array($response['error'] ?? null) ? $response['error'] : [];
+    foreach ([$response['error_code'] ?? null, $response['code'] ?? null, $error['code'] ?? null] as $code) {
+        if (is_string($code) && preg_match('/\A[A-Z][A-Z0-9_]{0,63}\z/', $code)) {
+            $secrets = [chapa_private_key(), getenv('CHAPA_WEBHOOK_SECRET')];
+            foreach ($secrets as $secret) {
+                if (is_string($secret) && $secret !== '' && hash_equals($secret, $code)) {
+                    continue 2;
+                }
+            }
+            return $code;
+        }
+    }
+    return null;
+}
+
+function chapa_safe_provider_message(array $response) {
+    $error = is_array($response['error'] ?? null) ? $response['error'] : [];
+    $message = $response['message'] ?? $error['message'] ?? null;
+    if (!is_string($message) || strlen($message) > 120 || !preg_match('/\A[A-Za-z ]+\z/', $message)) {
+        return null;
+    }
+    $allowedWords = [
+        'a', 'amount', 'and', 'are', 'bad', 'complete', 'could', 'currency', 'duplicate',
+        'enabled', 'error', 'exceeded', 'failed', 'forbidden', 'found', 'gateway', 'invalid',
+        'is', 'key', 'limit', 'maximum', 'method', 'minimum', 'not', 'payment', 'please',
+        'rate', 'reference', 'rejected', 'request', 'server', 'service', 'temporarily',
+        'the', 'this', 'transaction', 'try', 'unauthorized', 'unavailable', 'unsupported'
+    ];
+    $words = preg_split('/\s+/', strtolower(trim($message)));
+    if (!$words) {
+        return null;
+    }
+    foreach ($words as $word) {
+        if (!in_array($word, $allowedWords, true)) {
+            return null;
+        }
+    }
+    return trim($message);
+}
+
+function chapa_log_api_failure($method, $path, $status = null, ?array $providerResponse = null) {
+    $method = in_array($method, ['GET', 'POST'], true) ? $method : 'UNKNOWN';
+    $details = 'Chapa API request failed: method=' . $method
+        . ' path=' . chapa_diagnostic_api_path($path);
+    if (is_int($status)) {
+        $details .= ' status=' . $status;
+    }
+    $code = $providerResponse === null ? null : chapa_safe_provider_error_code($providerResponse);
+    if ($code !== null) {
+        $details .= ' provider_code=' . $code;
+    }
+    $message = $providerResponse === null ? null : chapa_safe_provider_message($providerResponse);
+    if ($message !== null) {
+        $details .= ' provider_message="' . $message . '"';
+    }
+    error_log($details);
+}
+
 function chapa_api_request($method, $path, ?array $payload = null, $idempotencyKey = null, $transport = null) {
     $privateKey = chapa_private_key();
     if ($privateKey === null) {
@@ -221,21 +290,36 @@ function chapa_api_request($method, $path, ?array $payload = null, $idempotencyK
     }
 
     $transport = $transport ?? 'chapa_stream_transport';
-    $response = $transport($method, chapa_api_base_url() . $path, $headers, $body);
+    try {
+        $response = $transport($method, chapa_api_base_url() . $path, $headers, $body);
+    } catch (Throwable $e) {
+        error_log(
+            'Chapa API transport failed: method='
+            . (in_array($method, ['GET', 'POST'], true) ? $method : 'UNKNOWN')
+            . ' path=' . chapa_diagnostic_api_path($path)
+            . ' exception=' . get_class($e)
+        );
+        throw $e;
+    }
     if (!is_array($response)
         || !isset($response['status'], $response['body'])
         || !is_string($response['body'])) {
+        chapa_log_api_failure($method, $path);
         throw new ChapaException('Chapa returned an invalid response.');
     }
     $status = (int)$response['status'];
     if ($status < 200 || $status >= 300) {
+        $providerResponse = json_decode($response['body'], true);
+        chapa_log_api_failure($method, $path, $status, is_array($providerResponse) ? $providerResponse : null);
         throw new ChapaException(chapa_http_error($status));
     }
     $decoded = json_decode($response['body'], true);
     if (!is_array($decoded)) {
+        chapa_log_api_failure($method, $path, $status);
         throw new ChapaException('Chapa returned an invalid JSON response.');
     }
     if (($decoded['status'] ?? '') !== 'success') {
+        chapa_log_api_failure($method, $path, $status, $decoded);
         throw new ChapaException('Chapa could not complete the payment request.');
     }
     return $decoded;
@@ -308,7 +392,7 @@ function chapa_validate_permitted_amount($amountMinor, $transport = null) {
     throw new ChapaException('The order total is outside the enabled Chapa ETB payment limits.');
 }
 
-function chapa_initialize_payment(array $payload, $idempotencyKey, $transport = null) {
+function chapa_initialize_payment(array $payload, $idempotencyKey, $transport = null, $onPhase = null) {
     if (!is_int($payload['amount'] ?? null) || $payload['amount'] < 100
         || ($payload['currency'] ?? null) !== 'ETB'
         || !is_string($payload['merchant_reference'] ?? null)
@@ -316,7 +400,13 @@ function chapa_initialize_payment(array $payload, $idempotencyKey, $transport = 
         || strlen($payload['merchant_reference']) > 20) {
         throw new ChapaException('The Chapa payment details are invalid.');
     }
+    if (is_callable($onPhase)) {
+        $onPhase('payment_method_validation');
+    }
     chapa_validate_permitted_amount($payload['amount'], $transport);
+    if (is_callable($onPhase)) {
+        $onPhase('hosted_checkout_initialization');
+    }
     if (isset($payload['customer']) && !is_array($payload['customer'])) {
         throw new ChapaException('The Chapa customer details are invalid.');
     }
@@ -694,8 +784,17 @@ function chapa_start_checkout($orderId, $userId) {
         $payload['customer'] = $customer;
     }
 
+    $failurePhase = 'payment_method_validation';
     try {
-        $initialized = chapa_initialize_payment($payload, $attempt['idempotency_key']);
+        $initialized = chapa_initialize_payment(
+            $payload,
+            $attempt['idempotency_key'],
+            null,
+            static function ($phase) use (&$failurePhase) {
+                $failurePhase = $phase;
+            }
+        );
+        $failurePhase = 'database_persistence_after_initialization';
         db()->beginTransaction();
         $lock = db()->prepare('SELECT status FROM chapa_payment_attempts WHERE id=? FOR UPDATE');
         $lock->execute([(int)$attempt['id']]);
@@ -754,7 +853,42 @@ function chapa_start_checkout($orderId, $userId) {
             if (db()->inTransaction()) db()->rollBack();
             error_log('Chapa initialization failure could not be recorded.');
         }
-        error_log('Chapa payment initialization failed.');
+        $failure = 'Chapa payment initialization failed: phase=' . $failurePhase
+            . ' exception=' . get_class($e);
+        if ($e instanceof ChapaException) {
+            $fixedMessages = [
+                'Chapa is not configured. Set CHAPA_MODE and its matching private key.',
+                'Chapa could not be reached. Please try again.',
+                'Chapa returned an invalid response.',
+                'Chapa returned an invalid JSON response.',
+                'Chapa could not complete the payment request.',
+                'Chapa returned invalid payment method limits.',
+                'Chapa payments must be at least 100 ETB minor units.',
+                'The order total is outside the enabled Chapa ETB payment limits.',
+                'The Chapa payment details are invalid.',
+                'The Chapa customer details are invalid.',
+                'The Chapa payment request could not be prepared.',
+                'A persisted Chapa idempotency key is required.',
+                'Chapa could not initialize this payment.',
+                'Chapa returned an invalid checkout address.',
+                'Chapa returned an invalid payment reference.',
+                chapa_http_error(400),
+                chapa_http_error(401),
+                chapa_http_error(403),
+                chapa_http_error(404),
+                chapa_http_error(409),
+                chapa_http_error(429),
+                chapa_http_error(500)
+            ];
+            if (in_array($e->getMessage(), $fixedMessages, true)) {
+                $failure .= ' message="' . $e->getMessage() . '"';
+            } else {
+                $failure .= ' error=unexpected_error';
+            }
+        } else {
+            $failure .= ' error=unexpected_error';
+        }
+        error_log($failure);
         throw new PaymentWorkflowException('Chapa could not start this payment. You can safely retry the same operation from your order.');
     }
 }
