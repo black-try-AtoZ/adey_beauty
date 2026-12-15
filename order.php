@@ -144,7 +144,7 @@ require 'includes/header.php';
     <?php endif; ?>
     <?php $latestChapaAttempt=$chapaAttempts[0]??null; ?>
     <?php if(!is_admin()&&$order['payment_status']!=='Paid'&&$chapaAttempts): ?>
-        <?php if(in_array($latestChapaAttempt['status'],['PENDING','INITIALIZING','UNKNOWN'],true)): ?>
+        <?php if(in_array($latestChapaAttempt['status'],['PENDING','AUTH_NEEDED','INITIALIZING','UNKNOWN'],true)): ?>
             <form method="post" action="chapa_return.php" class="admin-actions">
                 <input type="hidden" name="csrf" value="<?=e(csrf_token())?>">
                 <input type="hidden" name="attempt_id" value="<?=(int)$latestChapaAttempt['id']?>">

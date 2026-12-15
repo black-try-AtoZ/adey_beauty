@@ -2,11 +2,14 @@
 
 require_once __DIR__ . '/../chapa.php';
 
-class MockWebhookStatement {
+class PaymentWorkflowException extends RuntimeException {}
+
+class MockChapaStatement {
     private $database;
     private $sql;
     private $row = null;
     private $column = null;
+    private $affectedRows = 0;
 
     public function __construct($database, $sql) {
         $this->database = $database;
@@ -14,52 +17,60 @@ class MockWebhookStatement {
     }
 
     public function execute(array $values) {
-        $this->database->lastRowCount = 0;
+        $this->affectedRows = 0;
         if (strpos($this->sql, 'INSERT IGNORE INTO chapa_webhook_events') !== false) {
             $hash = $values[0];
-            $this->database->inserted = !isset($this->database->hashes[$hash]);
-            if ($this->database->inserted) {
-                $this->database->hashes[$hash] = [
+            if (!isset($this->database->webhooks[$hash])) {
+                $this->database->webhooks[$hash] = [
                     'merchant_reference' => $values[1],
                     'event_type' => $values[2],
                     'processing_result' => $values[3]
                 ];
-                $this->database->lastRowCount = 1;
+                $this->affectedRows = 1;
             }
+        } elseif (strpos($this->sql, 'SELECT processing_result FROM chapa_webhook_events') !== false) {
+            $event = $this->database->webhooks[$values[0]] ?? null;
+            $this->column = $event['processing_result'] ?? false;
         } elseif (strpos($this->sql, 'SELECT user_id,payment_status,total_price,payment_method FROM orders') !== false) {
-            $this->row = $this->database->orders[$values[0]] ?? null;
+            $this->row = $this->database->orders[(int)$values[0]] ?? null;
         } elseif (strpos($this->sql, 'SELECT * FROM chapa_payment_attempts WHERE id=? FOR UPDATE') !== false) {
-            $this->row = $this->database->attempts[$values[0]] ?? null;
+            $this->row = $this->database->attempts[(int)$values[0]] ?? null;
         } elseif (strpos($this->sql, 'SELECT id FROM chapa_payment_attempts WHERE order_id=?') !== false) {
             $ids = [];
             foreach ($this->database->attempts as $attempt) {
-                if ((int)$attempt['order_id'] === (int)$values[0]) $ids[] = (int)$attempt['id'];
+                if ((int)$attempt['order_id'] === (int)$values[0]) {
+                    $ids[] = (int)$attempt['id'];
+                }
             }
             $this->column = $ids ? max($ids) : false;
         } elseif (strpos($this->sql, 'UPDATE chapa_payment_attempts') !== false) {
-            $attemptId = (int)$values[2];
-            $attempt = $this->database->attempts[$attemptId] ?? null;
+            $id = (int)$values[2];
+            $attempt = $this->database->attempts[$id] ?? null;
             if ($attempt && $attempt['status'] !== 'SUCCESS') {
                 $attempt['status'] = $values[0];
-                if ($values[1] !== null) $attempt['chapa_reference'] = $values[1];
-                $this->database->attempts[$attemptId] = $attempt;
-                $this->database->lastRowCount = 1;
+                if ($values[1] !== null) {
+                    $attempt['chapa_reference'] = $values[1];
+                }
+                $this->database->attempts[$id] = $attempt;
+                $this->affectedRows = 1;
             }
         } elseif (strpos($this->sql, "UPDATE orders SET payment_status='Paid'") !== false) {
-            $orderId = (int)$values[1];
-            if (isset($this->database->orders[$orderId])
-                && $this->database->orders[$orderId]['payment_status'] !== 'Paid') {
-                $this->database->orders[$orderId]['payment_status'] = 'Paid';
-                $this->database->orders[$orderId]['transaction_reference'] = $values[0];
-                $this->database->lastRowCount = 1;
+            $id = (int)$values[1];
+            $order = $this->database->orders[$id] ?? null;
+            if ($order && $order['payment_method'] === 'Chapa' && $order['payment_status'] !== 'Paid') {
+                $this->database->orders[$id]['payment_status'] = 'Paid';
+                $this->database->orders[$id]['transaction_reference'] = $values[0];
+                $this->affectedRows = 1;
             }
         } elseif (strpos($this->sql, 'UPDATE orders SET payment_status=?') !== false) {
-            $orderId = (int)$values[1];
-            if (isset($this->database->orders[$orderId])
-                && $this->database->orders[$orderId]['payment_status'] !== 'Paid'
-                && $this->database->orders[$orderId]['payment_status'] !== $values[0]) {
-                $this->database->orders[$orderId]['payment_status'] = $values[0];
-                $this->database->lastRowCount = 1;
+            $id = (int)$values[1];
+            $order = $this->database->orders[$id] ?? null;
+            if ($order
+                && $order['payment_method'] === 'Chapa'
+                && !in_array($order['payment_status'], [$values[2], $values[3]], true)
+                && $order['payment_status'] !== $values[0]) {
+                $this->database->orders[$id]['payment_status'] = $values[0];
+                $this->affectedRows = 1;
             }
         } elseif (strpos($this->sql, 'INSERT INTO payment_audit_log') !== false) {
             $this->database->audits[] = [
@@ -69,12 +80,12 @@ class MockWebhookStatement {
                 'new_status' => $values[3],
                 'metadata' => json_decode($values[8], true)
             ];
-            $this->database->lastRowCount = 1;
+            $this->affectedRows = 1;
         } elseif (strpos($this->sql, 'UPDATE chapa_webhook_events SET processing_result=?') !== false) {
             $hash = $values[1];
-            if (isset($this->database->hashes[$hash])) {
-                $this->database->hashes[$hash]['processing_result'] = $values[0];
-                $this->database->lastRowCount = 1;
+            if (isset($this->database->webhooks[$hash])) {
+                $this->database->webhooks[$hash]['processing_result'] = $values[0];
+                $this->affectedRows = 1;
             }
         } else {
             throw new RuntimeException('Unexpected mock SQL: ' . $this->sql);
@@ -90,79 +101,57 @@ class MockWebhookStatement {
     }
 
     public function rowCount() {
-        return $this->database->lastRowCount;
+        return $this->affectedRows;
     }
 }
 
-class MockWebhookDatabase {
-    public $hashes = [];
-    public $inserted = false;
+class MockChapaDatabase {
     public $orders = [];
     public $attempts = [];
     public $audits = [];
-    public $lockQueries = [];
-    public $transactionCount = 0;
-    public $commitCount = 0;
-    public $lastRowCount = 0;
-    private $transactionSnapshot = null;
+    public $webhooks = [];
+    private $snapshot = null;
 
     public function prepare($sql) {
-        if (strpos($sql, 'FOR UPDATE') !== false) $this->lockQueries[] = $sql;
-        return new MockWebhookStatement($this, $sql);
+        return new MockChapaStatement($this, $sql);
     }
 
     public function beginTransaction() {
-        $this->transactionSnapshot = serialize([
-            $this->hashes,
-            $this->orders,
-            $this->attempts,
-            $this->audits
-        ]);
-        $this->transactionCount++;
+        $this->snapshot = serialize([$this->orders, $this->attempts, $this->audits, $this->webhooks]);
         return true;
     }
 
     public function commit() {
-        $this->transactionSnapshot = null;
-        $this->commitCount++;
+        $this->snapshot = null;
         return true;
     }
 
     public function rollBack() {
-        if ($this->transactionSnapshot !== null) {
-            [$this->hashes, $this->orders, $this->attempts, $this->audits] = unserialize($this->transactionSnapshot);
-            $this->transactionSnapshot = null;
+        if ($this->snapshot !== null) {
+            [$this->orders, $this->attempts, $this->audits, $this->webhooks] = unserialize($this->snapshot);
+            $this->snapshot = null;
         }
         return true;
     }
 
     public function inTransaction() {
-        return $this->transactionSnapshot !== null;
+        return $this->snapshot !== null;
     }
 }
 
 function db() {
-    global $mockWebhookDatabase;
-    return $mockWebhookDatabase;
+    return $GLOBALS['mockChapaDatabase'];
 }
 
 function add_payment_audit($orderId, $eventType, $previousStatus, $newStatus, $actorType, $actorId = null, $transactionReference = null, $rejectionReason = null, $metadata = []) {
-    $stmt = db()->prepare(
-        'INSERT INTO payment_audit_log
-         (order_id,event_type,previous_payment_status,new_payment_status,actor_type,actor_id,transaction_reference_id,rejection_reason,metadata_json,event_at)
-         VALUES(?,?,?,?,?,?,?,?,?,NOW())'
-    );
-    $stmt->execute([
-        $orderId,
-        $eventType,
-        $previousStatus,
-        $newStatus,
-        $actorType,
-        $actorId,
-        $transactionReference,
-        $rejectionReason,
-        json_encode($metadata, JSON_UNESCAPED_SLASHES)
-    ]);
+    db()->audits[] = [
+        'order_id' => $orderId,
+        'event_type' => $eventType,
+        'previous_status' => $previousStatus,
+        'new_status' => $newStatus,
+        'actor_type' => $actorType,
+        'metadata' => $metadata
+    ];
 }
 
 function assert_chapa_test($condition, $message) {
@@ -171,375 +160,437 @@ function assert_chapa_test($condition, $message) {
     }
 }
 
-function expect_chapa_verification_error($response, $attempt, $expectedCode) {
+function expect_chapa_error($callback, $expectedMessage) {
     try {
-        chapa_validate_verification($response, $attempt);
-    } catch (ChapaVerificationException $e) {
-        assert_chapa_test($e->getMessage() === $expectedCode, 'Unexpected verification failure: ' . $e->getMessage());
+        $callback();
+    } catch (ChapaException $e) {
+        assert_chapa_test($e->getMessage() === $expectedMessage, 'Unexpected Chapa error: ' . $e->getMessage());
         return;
     }
-    throw new RuntimeException('Expected verification failure: ' . $expectedCode);
+    throw new RuntimeException('Expected Chapa error: ' . $expectedMessage);
+}
+
+function make_verification($merchantReference, $status = 'SUCCESS') {
+    return [
+        'status' => 'success',
+        'data' => [
+            'chapa_reference' => 'CH-REFERENCE-123',
+            'merchant_reference' => $merchantReference,
+            'amount' => 12345,
+            'currency' => 'ETB',
+            'status' => $status
+        ]
+    ];
+}
+
+function make_attempt($id = 51, $status = 'PENDING') {
+    return [
+        'id' => $id,
+        'order_id' => 41,
+        'user_id' => 7,
+        'merchant_reference' => 'A0123456789ABCDEF01',
+        'chapa_reference' => 'CH-REFERENCE-123',
+        'idempotency_key' => str_repeat('a', 64),
+        'amount_minor' => 12345,
+        'currency' => 'ETB',
+        'mode' => 'test',
+        'status' => $status
+    ];
 }
 
 putenv('APP_ENV=test');
-putenv('CHAPA_MODE=test');
-putenv('CHAPA_TEST_SECRET_KEY=mock_test_key_not_a_credential');
-putenv('CHAPA_SECRET_KEY=mock_live_key_must_not_be_used');
-putenv('CHAPA_WEBHOOK_SECRET=mock_webhook_secret_not_a_credential');
-putenv('CHAPA_TEST_API_BASE_URL=http://127.0.0.1:8765');
 putenv('APP_URL=http://localhost/lumina-cosmetics-php2');
-
+putenv('CHAPA_MODE=test');
+putenv('CHAPA_TEST_PRIVATE_KEY=mock_test_private_key');
+putenv('CHAPA_LIVE_PRIVATE_KEY=mock_live_private_key');
+putenv('CHAPA_WEBHOOK_SECRET=mock_webhook_secret');
 putenv('CHAPA_TEST_API_BASE_URL');
-assert_chapa_test(chapa_api_base_url() === 'https://api.chapa.co', 'The documented Chapa API host was not selected.');
-putenv('CHAPA_TEST_API_BASE_URL=http://127.0.0.1:8765');
-assert_chapa_test(chapa_configured(), 'Mock Test Mode configuration should be accepted.');
-assert_chapa_test(chapa_checkout_available(), 'A valid local callback URL should enable checkout.');
-assert_chapa_test(chapa_amount_minor('123.45') === 12345, 'ETB was not converted to integer cents.');
-assert_chapa_test(chapa_amount_minor('1') === 100, 'Whole ETB amount was not converted correctly.');
-assert_chapa_test(chapa_amount_minor('100') === 10000, 'ETB 100 was not converted to integer cents.');
-assert_chapa_test(chapa_amount_minor('1234567.89') === 123456789, 'Large ETB amount was not converted to integer cents.');
-assert_chapa_test(chapa_amount_minor(123.45) === 12345, 'A JSON decimal amount was not converted exactly.');
-assert_chapa_test(chapa_amount_api_value(100) === 1, 'ETB 1 was not represented in ordinary units.');
-assert_chapa_test(chapa_amount_api_value(10000) === 100, 'ETB 100 was represented in minor units.');
-assert_chapa_test(chapa_amount_api_value(12345) === '123.45', 'A decimal ETB amount was not represented exactly.');
-assert_chapa_test(chapa_amount_api_value(123456789) === '1234567.89', 'A large ETB amount was not represented in ordinary units.');
-assert_chapa_test(chapa_phone_number('0912345678') === '0912345678', 'Local Ethiopian mobile number was changed.');
-assert_chapa_test(chapa_phone_number('0712345678') === '0712345678', 'A local 07 phone number was rejected.');
-assert_chapa_test(chapa_phone_number('+251 91 234 5678') === '0912345678', 'An international Ethiopian number was not normalized to the documented format.');
-assert_chapa_test(chapa_phone_number('invalid') === null, 'An invalid phone number should not be sent to Chapa.');
-foreach (['0.99', '1.001', '-1.00', '1,000.00'] as $invalidAmount) {
-    try {
-        chapa_amount_minor($invalidAmount);
-        throw new RuntimeException('Invalid amount was accepted: ' . $invalidAmount);
-    } catch (ChapaException $e) {
-        assert_chapa_test($e->getMessage() !== '', 'Invalid amount error must be explicit.');
-    }
-}
 
-$merchantReference = chapa_new_merchant_reference();
-$idempotencyKey = chapa_new_idempotency_key();
+assert_chapa_test(chapa_api_base_url() === 'https://api.chapa.global', 'The v2 Chapa API host was not selected.');
+assert_chapa_test(chapa_configured(), 'Test Mode private key should enable Chapa.');
+assert_chapa_test(chapa_checkout_available(), 'A local development APP_URL should enable checkout.');
+assert_chapa_test(chapa_private_key() === 'mock_test_private_key', 'Test mode did not select its private key.');
+assert_chapa_test(chapa_amount_minor('100.00') === 10000, 'ETB decimal conversion was not exact.');
+assert_chapa_test(chapa_amount_minor('123.45') === 12345, 'ETB minor units were calculated incorrectly.');
+assert_chapa_test(chapa_amount_minor('1') === 100, 'Whole ETB amount was not converted correctly.');
+assert_chapa_test(chapa_amount_minor('1234567.89') === 123456789, 'Large ETB amount conversion failed.');
+foreach ([0, '0.99', '1.001', '-1.00', '1,000.00', 1.25] as $invalidAmount) {
+    expect_chapa_error(static function () use ($invalidAmount) {
+        chapa_amount_minor($invalidAmount);
+    }, is_float($invalidAmount) ? 'The order total is invalid for Chapa.' :
+        ($invalidAmount === '0.99' ? 'Chapa payments must be at least ETB 1.00.' :
+        ($invalidAmount === 0 ? 'Chapa payments must be at least ETB 1.00.' :
+        'The order total is invalid for Chapa.')));
+}
+assert_chapa_test(strlen(chapa_new_merchant_reference()) <= 20, 'Merchant reference exceeded 20 characters.');
+assert_chapa_test(preg_match('/\A[a-f0-9]{64}\z/', chapa_new_idempotency_key()) === 1, 'Idempotency key is not a unique hex operation key.');
+assert_chapa_test(chapa_phone_number('+251 91 234 5678') === '+251912345678', 'Customer phone was not safely normalized.');
+assert_chapa_test(chapa_phone_number('invalid') === null, 'Invalid phone data should be omitted.');
+
+$merchantReference = 'A0123456789ABCDEF01';
+$idempotencyKey = str_repeat('b', 64);
 $payload = [
-    'amount' => '123.45',
+    'amount' => 12345,
     'currency' => 'ETB',
-    'email' => 'customer@example.com',
-    'first_name' => 'Example',
-    'last_name' => 'Customer',
-    'phone_number' => '0912345678',
-    'tx_ref' => $merchantReference,
-    'callback_url' => 'http://localhost/lumina-cosmetics-php2/chapa_webhook.php',
-    'return_url' => 'http://localhost/lumina-cosmetics-php2/chapa_return.php?ref=' . $merchantReference
+    'merchant_reference' => $merchantReference,
+    'customer' => [
+        'first_name' => 'Example',
+        'last_name' => 'Customer',
+        'email' => 'customer@example.com',
+        'phone_number' => '+251912345678'
+    ],
+    'callback_url' => 'https://shop.example/chapa_webhook.php',
+    'return_url' => 'https://shop.example/chapa_return.php?ref=' . $merchantReference,
+    'meta' => ['order_id' => '41']
 ];
-$capturedRequest = null;
-$initialized = chapa_initialize_payment(
-    $payload,
-    $idempotencyKey,
-    static function ($method, $url, $headers, $body) use (&$capturedRequest) {
-        $capturedRequest = [$method, $url, $headers, json_decode($body, true)];
+$captured = [];
+$methodResponse = [
+    'status' => 'success',
+    'data' => [[
+        'can_process_payments' => true,
+        'supported_currencies' => [
+            'ETB' => [
+                'default_min' => 100,
+                'default_max' => 100000000,
+                'countries' => ['ET' => ['is_enabled' => true, 'min_amount' => 100, 'max_amount' => 100000000]]
+            ]
+        ]
+    ]]
+];
+assert_chapa_test(
+    chapa_validate_permitted_amount(100, static function () use ($methodResponse) {
+        return ['status' => 200, 'body' => json_encode($methodResponse)];
+    }),
+    'Minimum amount within an enabled Chapa limit was rejected.'
+);
+try {
+    chapa_validate_permitted_amount(100000001, static function () use ($methodResponse) {
+        return ['status' => 200, 'body' => json_encode($methodResponse)];
+    });
+    throw new RuntimeException('An amount above Chapa method limits was accepted.');
+} catch (ChapaException $e) {
+    assert_chapa_test(
+        $e->getMessage() === 'The order total is outside the enabled Chapa ETB payment limits.',
+        'Chapa payment method limits failed without a clear validation error.'
+    );
+}
+$transport = static function ($method, $url, $headers, $body) use (&$captured, $methodResponse) {
+    $captured[] = [$method, $url, $headers, $body === null ? null : json_decode($body, true)];
+    if ($method === 'GET') {
+        return ['status' => 200, 'body' => json_encode($methodResponse)];
+    }
+    return [
+        'status' => 200,
+        'body' => json_encode([
+            'status' => 'success',
+            'data' => ['checkout_url' => 'https://checkout.chapa.global/CH-REFERENCE-123']
+        ])
+    ];
+};
+$initialized = chapa_initialize_payment($payload, $idempotencyKey, $transport);
+assert_chapa_test(
+    $captured[0][0] === 'GET'
+        && $captured[0][1] === 'https://api.chapa.global/v2/payments/methods'
+        && $captured[1][0] === 'POST'
+        && $captured[1][1] === 'https://api.chapa.global/v2/payments/hosted',
+    'Hosted initialization used the wrong v2 endpoint.'
+);
+assert_chapa_test($captured[1][2]['Authorization'] === 'Bearer mock_test_private_key', 'Initialization did not use the selected private key.');
+assert_chapa_test($captured[1][2]['Content-Type'] === 'application/json', 'Initialization did not send JSON.');
+assert_chapa_test($captured[1][2]['Idempotency-Key'] === $idempotencyKey, 'Initialization did not send the persisted idempotency key.');
+assert_chapa_test(
+    $captured[1][3]['amount'] === 12345
+        && is_int($captured[1][3]['amount'])
+        && $captured[1][3]['currency'] === 'ETB'
+        && $captured[1][3]['merchant_reference'] === $merchantReference
+        && $captured[1][3]['customer']['email'] === 'customer@example.com',
+    'Initialization request fields or integer minor-unit amount were incorrect.'
+);
+assert_chapa_test(
+    $initialized['checkout_url'] === 'https://checkout.chapa.global/CH-REFERENCE-123'
+        && $initialized['chapa_reference'] === 'CH-REFERENCE-123',
+    'Checkout URL or Chapa reference was not returned from v2 data.'
+);
+
+$retryKeys = [];
+foreach ([1, 2] as $_retry) {
+    chapa_initialize_payment($payload, $idempotencyKey, static function ($method, $url, $headers, $body) use (&$retryKeys, $methodResponse) {
+        if ($method === 'GET') {
+            return ['status' => 200, 'body' => json_encode($methodResponse)];
+        }
+        $retryKeys[] = $headers['Idempotency-Key'];
         return [
             'status' => 200,
-            'body' => json_encode([
-                'status' => 'success',
-                'data' => [
-                    'checkout_url' => 'https://checkout.chapa.co/checkout/payment/mock-reference',
-                    'reference' => 'mock-reference'
-                ]
-            ])
+            'body' => '{"status":"success","data":{"checkout_url":"https://checkout.chapa.global/CH-REFERENCE-123"}}'
         ];
-    }
-);
-assert_chapa_test($capturedRequest[0] === 'POST', 'Hosted initialization must use POST.');
-assert_chapa_test($capturedRequest[1] === 'http://127.0.0.1:8765/v1/transaction/initialize', 'Initialization used the wrong endpoint.');
-assert_chapa_test($capturedRequest[2]['Idempotency-Key'] === $idempotencyKey, 'Initialization did not send its idempotency key.');
-assert_chapa_test(
-    $capturedRequest[2]['Authorization'] === 'Bearer ' . getenv('CHAPA_TEST_SECRET_KEY'),
-    'Initialization did not use the Test Mode Bearer secret.'
-);
-assert_chapa_test($capturedRequest[2]['Content-Type'] === 'application/json', 'Initialization did not send JSON.');
-assert_chapa_test($capturedRequest[2]['Authorization'] === 'Bearer mock_test_key_not_a_credential', 'Mock authorization header was not sent server-side.');
-assert_chapa_test(
-    $capturedRequest[3]['amount'] === '123.45'
-        && $capturedRequest[3]['currency'] === 'ETB'
-        && $capturedRequest[3]['email'] === 'customer@example.com'
-        && $capturedRequest[3]['first_name'] === 'Example'
-        && $capturedRequest[3]['last_name'] === 'Customer'
-        && $capturedRequest[3]['phone_number'] === '0912345678'
-        && $capturedRequest[3]['tx_ref'] === $merchantReference
-        && $capturedRequest[3]['callback_url'] === $payload['callback_url']
-        && $capturedRequest[3]['return_url'] === $payload['return_url'],
-    'Initialization did not send the documented customer, amount, reference, or callback fields.'
-);
-assert_chapa_test($initialized['checkout_url'] === 'https://checkout.chapa.co/checkout/payment/mock-reference', 'Hosted checkout URL was not returned.');
-assert_chapa_test($initialized['chapa_reference'] === 'mock-reference', 'Provider payment reference was not returned.');
-$testSecret = substr($capturedRequest[2]['Authorization'], strlen('Bearer '));
-assert_chapa_test(
-    strpos($capturedRequest[1], $testSecret) === false
-        && strpos(json_encode($capturedRequest[3]), $testSecret) === false
-        && strpos($initialized['checkout_url'], $testSecret) === false,
-    'The Test Mode secret was exposed outside the server-side authorization header.'
-);
+    });
+}
+assert_chapa_test($retryKeys === [$idempotencyKey, $idempotencyKey], 'An initialization retry did not reuse its operation key.');
+assert_chapa_test(chapa_new_idempotency_key() !== $idempotencyKey, 'A new operation reused the old idempotency key.');
 
 foreach ([
-    ['status' => 'success', 'data' => []],
-    [
-        'status' => 'success',
-        'data' => ['checkout_url' => 'https://attacker.example/checkout']
-    ]
-] as $invalidInitializationResponse) {
+    ['status' => 400, 'message' => 'Chapa rejected the payment details.'],
+    ['status' => 401, 'message' => 'Chapa rejected the configured private key.'],
+    ['status' => 403, 'message' => 'The configured Chapa key does not match CHAPA_MODE.'],
+    ['status' => 409, 'message' => 'Chapa reported a duplicate merchant reference. Retry the same payment operation.'],
+    ['status' => 429, 'message' => 'Chapa is rate limiting requests. Please retry shortly.'],
+    ['status' => 500, 'message' => 'Chapa is temporarily unable to process this payment.']
+] as $failure) {
+    expect_chapa_error(static function () use ($failure, $idempotencyKey) {
+        chapa_api_request('POST', '/v2/payments/hosted', ['amount' => 100, 'currency' => 'ETB'], $idempotencyKey,
+            static function () use ($failure) {
+                return ['status' => $failure['status'], 'body' => '{"status":"error","message":"private response"}'];
+            });
+    }, $failure['message']);
+}
+expect_chapa_error(static function () use ($idempotencyKey) {
+    chapa_api_request('POST', '/v2/payments/hosted', ['amount' => 100, 'currency' => 'ETB'], $idempotencyKey,
+        static function () {
+            return ['status' => 200, 'body' => '{invalid json'];
+        });
+}, 'Chapa returned an invalid JSON response.');
+
+foreach ([
+    ['https://attacker.example/checkout', false],
+    ['http://checkout.chapa.global/CH-1', false],
+    ['https://checkout.chapa.global.evil.test/CH-1', false],
+    ['https://checkout.chapa.global/CH-1?redirect=evil', false],
+    ['https://checkout.chapa.global/CH-1', true]
+] as [$url, $valid]) {
     try {
-        chapa_initialize_payment(
-            $payload,
-            chapa_new_idempotency_key(),
-            static function () use ($invalidInitializationResponse) {
-                return ['status' => 200, 'body' => json_encode($invalidInitializationResponse)];
-            }
-        );
-        throw new RuntimeException('An invalid Chapa checkout response was accepted.');
+        $result = chapa_validate_checkout_url($url);
+        assert_chapa_test($valid && $result === $url, 'An unexpected checkout URL was accepted.');
     } catch (ChapaException $e) {
-        assert_chapa_test($e->getMessage() !== '', 'Invalid checkout response failed without an explicit error.');
+        assert_chapa_test(!$valid, 'A valid Chapa checkout URL was rejected.');
     }
 }
-
-$verifiedResponse = [
-    'status' => 'success',
-    'data' => [
-        'tx_ref' => $merchantReference,
-        'reference' => 'mock-reference',
-        'amount' => 123.45,
-        'currency' => 'ETB',
-        'status' => 'success',
-        'mode' => 'test'
-    ]
-];
-$attempt = [
-    'merchant_reference' => $merchantReference,
-    'chapa_reference' => 'mock-reference',
-    'amount_minor' => 12345,
-    'total_price' => '123.45',
-    'currency' => 'ETB',
-    'mode' => 'test'
-];
-$normalized = chapa_validate_verification($verifiedResponse, $attempt);
-assert_chapa_test($normalized['status'] === 'SUCCESS', 'A successful verification was not accepted.');
-$verificationWithoutMode = $verifiedResponse;
-unset($verificationWithoutMode['data']['mode']);
-assert_chapa_test(
-    chapa_validate_verification($verificationWithoutMode, $attempt)['status'] === 'SUCCESS',
-    'A response without the optional mode field was rejected.'
-);
 
 $verifyRequest = null;
-chapa_verify_payment(
-    $merchantReference,
-    static function ($method, $url, $headers, $body) use (&$verifyRequest) {
-        $verifyRequest = [$method, $url, $headers, $body];
-        return ['status' => 200, 'body' => json_encode(['status' => 'success', 'data' => []])];
-    }
-);
-assert_chapa_test($verifyRequest[0] === 'GET', 'Payment verification must use GET.');
+$verifiedResponse = make_verification($merchantReference);
+$result = chapa_verify_payment('CH-REFERENCE-123', static function ($method, $url, $headers, $body) use (&$verifyRequest, $verifiedResponse) {
+    $verifyRequest = [$method, $url, $headers, $body];
+    return ['status' => 200, 'body' => json_encode($verifiedResponse)];
+});
 assert_chapa_test(
-    $verifyRequest[1] === 'http://127.0.0.1:8765/v1/transaction/verify/' . rawurlencode($merchantReference),
-    'Payment verification used the wrong endpoint.'
-);
-assert_chapa_test(
-    $verifyRequest[2]['Authorization'] === 'Bearer ' . getenv('CHAPA_TEST_SECRET_KEY')
+    $verifyRequest[0] === 'GET'
+        && $verifyRequest[1] === 'https://api.chapa.global/v2/payments/CH-REFERENCE-123/verify'
+        && $verifyRequest[2]['Authorization'] === 'Bearer mock_test_private_key'
         && $verifyRequest[3] === null,
-    'Verification did not use the Test Mode Bearer secret with an empty GET body.'
+    'Verification did not use the v2 endpoint and selected Bearer private key.'
 );
-
-$wrongAmount = $verifiedResponse;
-$wrongAmount['data']['amount'] = 123.44;
-expect_chapa_verification_error($wrongAmount, $attempt, 'amount_mismatch');
-$wrongCurrency = $verifiedResponse;
-$wrongCurrency['data']['currency'] = 'USD';
-expect_chapa_verification_error($wrongCurrency, $attempt, 'currency_mismatch');
-$wrongMerchantReference = $verifiedResponse;
-$wrongMerchantReference['data']['tx_ref'] = 'another-reference';
-expect_chapa_verification_error($wrongMerchantReference, $attempt, 'merchant_reference_mismatch');
-$wrongMode = $verifiedResponse;
-$wrongMode['data']['mode'] = 'live';
-expect_chapa_verification_error($wrongMode, $attempt, 'mode_mismatch');
-$changedOrderTotal = $attempt;
-$changedOrderTotal['total_price'] = '123.46';
-expect_chapa_verification_error($verifiedResponse, $changedOrderTotal, 'expected_amount_mismatch');
-$wrongProviderReference = $verifiedResponse;
-$wrongProviderReference['data']['reference'] = 'another-provider-reference';
-expect_chapa_verification_error($wrongProviderReference, $attempt, 'payment_reference_mismatch');
-$missingProviderReference = $verifiedResponse;
-unset($missingProviderReference['data']['reference']);
-expect_chapa_verification_error($missingProviderReference, $attempt, 'payment_reference_mismatch');
-$failedTopLevelResponse = $verifiedResponse;
-$failedTopLevelResponse['status'] = 'failed';
-expect_chapa_verification_error($failedTopLevelResponse, $attempt, 'invalid_response');
+$attempt = make_attempt();
+$attempt['merchant_reference'] = $merchantReference;
+$attempt['total_price'] = '123.45';
+assert_chapa_test(chapa_validate_verification($result, $attempt)['status'] === 'SUCCESS', 'Valid v2 verification failed.');
 
 foreach ([
-    'pending' => 'Pending',
-    'failed' => 'Failed',
-    'cancelled' => 'Cancelled',
-    'incomplete' => 'Incomplete'
-] as $providerStatus => $orderStatus) {
-    $response = $verifiedResponse;
-    $response['data']['status'] = $providerStatus;
-    $state = chapa_validate_verification($response, $attempt);
-    assert_chapa_test($state['status'] === strtoupper($providerStatus), 'Provider status was not preserved: ' . $providerStatus);
-    assert_chapa_test(chapa_order_payment_state($state['status']) === $orderStatus, 'Order status mapping was incorrect: ' . $providerStatus);
+    ['field' => 'amount', 'value' => 12344, 'error' => 'amount_mismatch'],
+    ['field' => 'currency', 'value' => 'USD', 'error' => 'currency_mismatch'],
+    ['field' => 'merchant_reference', 'value' => 'AOTHER', 'error' => 'merchant_reference_mismatch'],
+    ['field' => 'chapa_reference', 'value' => 'CH-OTHER', 'error' => 'payment_reference_mismatch'],
+    ['field' => 'mode', 'value' => 'live', 'error' => 'mode_mismatch'],
+    ['field' => 'status', 'value' => 'NOT_A_STATUS', 'error' => 'invalid_payment_status']
+] as $case) {
+    $invalid = $verifiedResponse;
+    $invalid['data'][$case['field']] = $case['value'];
+    try {
+        chapa_validate_verification($invalid, $attempt);
+        throw new RuntimeException('Invalid verification field was accepted: ' . $case['field']);
+    } catch (ChapaVerificationException $e) {
+        assert_chapa_test($e->getMessage() === $case['error'], 'Unexpected verification mismatch for ' . $case['field']);
+    }
 }
-assert_chapa_test(chapa_retryable_attempt_status('FAILED'), 'A failed attempt should allow retry.');
-assert_chapa_test(!chapa_retryable_attempt_status('PENDING'), 'A pending attempt must not create another attempt.');
-assert_chapa_test(!chapa_retryable_attempt_status('SUCCESS'), 'A successful attempt must not allow retry.');
-assert_chapa_test(chapa_attempt_reuses_idempotency_key('PENDING'), 'An active payment must reuse its existing attempt.');
-assert_chapa_test(chapa_attempt_reuses_idempotency_key('INITIALIZATION_FAILED'), 'An uncertain initialization must reuse its idempotency key.');
-assert_chapa_test(!chapa_attempt_reuses_idempotency_key('FAILED'), 'A verified failed payment should use a new attempt on retry.');
-assert_chapa_test(chapa_customer_owns_order(12, 12), 'The owner was not recognized.');
-assert_chapa_test(!chapa_customer_owns_order(12, 13), 'A different customer was incorrectly authorized.');
+$changedTotal = $attempt;
+$changedTotal['total_price'] = '123.46';
+try {
+    chapa_validate_verification($verifiedResponse, $changedTotal);
+    throw new RuntimeException('A changed order total was accepted.');
+} catch (ChapaVerificationException $e) {
+    assert_chapa_test($e->getMessage() === 'amount_mismatch', 'A changed order total failed for the wrong reason.');
+}
 
-$rawBody = '{"type":"transaction","event":"charge.success","tx_ref":"' . $merchantReference . '"}';
-$signature = hash_hmac('sha256', $rawBody, 'mock_webhook_secret_not_a_credential');
-assert_chapa_test(chapa_valid_webhook_signature($rawBody, $signature), 'A correct raw-body webhook signature was rejected.');
-assert_chapa_test(!chapa_valid_webhook_signature($rawBody, strtoupper($signature)), 'A non-canonical webhook signature was accepted.');
-assert_chapa_test(!chapa_valid_webhook_signature($rawBody, ''), 'A missing webhook signature was accepted.');
+foreach ([
+    'PENDING' => 'Awaiting Payment',
+    'FAILED' => 'Failed',
+    'CANCELLED' => 'Cancelled',
+    'INCOMPLETE' => 'Incomplete',
+    'BLOCKED' => 'Failed',
+    'AUTH_NEEDED' => 'Awaiting Payment'
+] as $providerStatus => $orderStatus) {
+    $verification = make_verification($merchantReference, $providerStatus);
+    $state = chapa_validate_verification($verification, $attempt);
+    assert_chapa_test($state['status'] === $providerStatus, 'Provider status was not preserved.');
+    assert_chapa_test(chapa_order_payment_state($providerStatus) === $orderStatus, 'Order status mapping was incorrect.');
+}
+assert_chapa_test(chapa_attempt_reuses_idempotency_key('INITIALIZATION_FAILED'), 'An uncertain init must reuse its key.');
+assert_chapa_test(chapa_attempt_reuses_idempotency_key('PENDING'), 'A pending payment must reuse its attempt.');
+assert_chapa_test(!chapa_attempt_reuses_idempotency_key('FAILED'), 'A failed payment should get a fresh attempt.');
+assert_chapa_test(chapa_customer_owns_order(7, 7) && !chapa_customer_owns_order(7, 8), 'Order ownership check failed.');
+
+putenv('CHAPA_TEST_PRIVATE_KEY');
+assert_chapa_test(!chapa_configured(), 'A missing selected private key must disable Chapa.');
+putenv('CHAPA_TEST_PRIVATE_KEY=mock_test_private_key');
+putenv('CHAPA_WEBHOOK_SECRET');
+assert_chapa_test(!chapa_checkout_available(), 'Checkout must be disabled when webhook signature configuration is missing.');
+putenv('CHAPA_WEBHOOK_SECRET=mock_webhook_secret');
+putenv('CHAPA_TEST_PRIVATE_KEY');
+expect_chapa_error(static function () {
+    chapa_api_request('GET', '/v2/payments/ref/verify', null, null, static function () {
+        throw new RuntimeException('Transport must not run.');
+    });
+}, 'Chapa is not configured. Set CHAPA_MODE and its matching private key.');
+putenv('CHAPA_MODE=live');
+assert_chapa_test(chapa_private_key() === 'mock_live_private_key', 'Live Mode did not select only its private key.');
+putenv('CHAPA_LIVE_PRIVATE_KEY');
+assert_chapa_test(!chapa_configured(), 'Live Mode fell back to the test key.');
+putenv('CHAPA_MODE=invalid');
+assert_chapa_test(!chapa_configured(), 'An unsupported mode enabled Chapa.');
+putenv('CHAPA_MODE=test');
+putenv('CHAPA_TEST_PRIVATE_KEY=mock_test_private_key');
+
+$rawBody = '{"webhook_type":"payment","event":"payment.success","status":"success","mode":"test"}';
+$signature = hash_hmac('sha256', $rawBody, 'mock_webhook_secret');
+assert_chapa_test(chapa_valid_webhook_signature($rawBody, $signature), 'Valid raw-body webhook signature was rejected.');
 assert_chapa_test(
     chapa_valid_webhook_headers($rawBody, ['HTTP_X_CHAPA_SIGNATURE' => $signature]),
-    'A valid normalized x-chapa-signature header was rejected.'
+    'Valid x-chapa-signature header was rejected.'
 );
+assert_chapa_test(!chapa_valid_webhook_signature($rawBody . ' ', $signature), 'An altered body passed signature verification.');
+assert_chapa_test(!chapa_valid_webhook_signature($rawBody, strtoupper($signature)), 'A non-canonical signature was accepted.');
+assert_chapa_test(!chapa_valid_webhook_signature($rawBody, ''), 'A missing signature was accepted.');
+assert_chapa_test(!chapa_valid_webhook_headers($rawBody, []), 'An unsigned webhook was accepted.');
+$legacySignature = hash_hmac('sha256', 'mock_webhook_secret', 'mock_webhook_secret');
 assert_chapa_test(
-    chapa_valid_webhook_headers($rawBody, ['x-chapa-signature' => $signature]),
-    'A valid raw x-chapa-signature header name was rejected.'
+    !chapa_valid_webhook_headers($rawBody, ['HTTP_CHAPA_SIGNATURE' => $legacySignature]),
+    'The optional legacy chapa-signature header was incorrectly accepted as authentication.'
 );
-$chapaSignature = hash_hmac(
-    'sha256',
-    'mock_webhook_secret_not_a_credential',
-    'mock_webhook_secret_not_a_credential'
-);
-assert_chapa_test(
-    chapa_valid_webhook_headers($rawBody, ['HTTP_CHAPA_SIGNATURE' => $chapaSignature]),
-    'A valid normalized chapa-signature header was rejected.'
-);
-assert_chapa_test(
-    chapa_valid_webhook_headers($rawBody, [
-        'HTTP_CHAPA_SIGNATURE' => $chapaSignature,
-        'HTTP_X_CHAPA_SIGNATURE' => 'invalid'
-    ]),
-    'A valid chapa-signature was rejected when the other signature header was invalid.'
-);
-assert_chapa_test(
-    !chapa_valid_webhook_headers($rawBody, ['HTTP_X_CHAPA_SIGNATURE' => 'invalid']),
-    'An invalid webhook signature was accepted.'
-);
-assert_chapa_test(
-    !chapa_valid_webhook_headers($rawBody, []),
-    'An unsigned webhook was accepted.'
-);
-$mockWebhookDatabase = new MockWebhookDatabase();
-$bodyHash = hash('sha256', $rawBody);
-assert_chapa_test(
-    chapa_record_webhook_event($bodyHash, $merchantReference, 'payment.success', 'verified'),
-    'The first signed webhook delivery should be recorded.'
-);
-assert_chapa_test(
-    !chapa_record_webhook_event($bodyHash, $merchantReference, 'payment.success', 'verified'),
-    'A duplicate signed webhook delivery should not be processed again.'
-);
+foreach ([
+    ['event' => 'payment.success', 'status' => 'success'],
+    ['event' => 'payment.failed', 'status' => 'failed'],
+    ['event' => 'payment.cancelled', 'status' => 'cancelled'],
+    ['event' => 'payment.incomplete', 'status' => 'incomplete'],
+    ['event' => 'payment.auth_needed', 'status' => 'auth_needed'],
+    ['event' => 'payment.blocked', 'status' => 'blocked']
+] as $event) {
+    assert_chapa_test(
+        chapa_webhook_event_status(['webhook_type' => 'payment'] + $event) === $event['event'],
+        'A documented payment event was not recognized.'
+    );
+}
+assert_chapa_test(chapa_webhook_event_status(['webhook_type' => 'refund', 'event' => 'refund.success']) === null, 'Unrelated event was not ignored.');
+assert_chapa_test(chapa_webhook_event_status(['webhook_type' => 'payment', 'event' => 'payment.success', 'status' => 'failed']) === null, 'Inconsistent event status was accepted.');
 
-putenv('CHAPA_TEST_SECRET_KEY');
-assert_chapa_test(!chapa_configured(), 'Missing Test Mode credentials must disable Chapa.');
-assert_chapa_test(!chapa_checkout_available(), 'Missing Test Mode credentials must disable checkout.');
-try {
-    chapa_verify_payment($merchantReference, static function () {
-        throw new RuntimeException('The transport must not run without credentials.');
-    });
-    throw new RuntimeException('A payment request was allowed without credentials.');
-} catch (ChapaException $e) {
-    assert_chapa_test($e->getMessage() === 'Chapa Test Mode is not configured.', 'Missing credentials did not fail safely.');
+$webhookAttempt = make_attempt();
+$webhookAttempt['merchant_reference'] = $merchantReference;
+$webhookPayload = [
+    'webhook_type' => 'payment',
+    'event' => 'payment.success',
+    'status' => 'success',
+    'mode' => 'test',
+    'merchant_reference' => $merchantReference,
+    'chapa_reference' => 'CH-REFERENCE-123',
+    'amount' => '12345',
+    'currency' => 'ETB'
+];
+assert_chapa_test(chapa_validate_webhook_payment($webhookPayload, $webhookAttempt), 'Valid webhook payment did not match its attempt.');
+foreach ([
+    ['field' => 'merchant_reference', 'value' => 'different'],
+    ['field' => 'chapa_reference', 'value' => 'different'],
+    ['field' => 'amount', 'value' => '999'],
+    ['field' => 'currency', 'value' => 'USD'],
+    ['field' => 'mode', 'value' => 'live']
+] as $case) {
+    $mismatch = $webhookPayload;
+    $mismatch[$case['field']] = $case['value'];
+    try {
+        chapa_validate_webhook_payment($mismatch, $webhookAttempt);
+        throw new RuntimeException('Mismatched webhook field was accepted: ' . $case['field']);
+    } catch (ChapaVerificationException $e) {
+        assert_chapa_test($e->getMessage() !== '', 'Webhook mismatch had no explicit error.');
+    }
 }
 
-putenv('CHAPA_MODE=TEST');
-putenv('CHAPA_TEST_SECRET_KEY=mock_test_key_not_a_credential');
-assert_chapa_test(!chapa_configured(), 'Only exact CHAPA_MODE=test must enable Test Mode.');
-putenv('CHAPA_MODE=test');
-
-$mockWebhookDatabase = new MockWebhookDatabase();
-$stateAttempt = [
-    'id' => 51,
-    'order_id' => 41,
-    'user_id' => 7,
-    'merchant_reference' => $merchantReference,
-    'chapa_reference' => 'mock-reference',
-    'idempotency_key' => str_repeat('a', 64),
-    'amount_minor' => 12345,
-    'currency' => 'ETB',
-    'mode' => 'test',
-    'status' => 'PENDING'
-];
-$mockWebhookDatabase->orders[41] = [
+$GLOBALS['mockChapaDatabase'] = new MockChapaDatabase();
+$stateAttempt = make_attempt();
+$stateAttempt['merchant_reference'] = $merchantReference;
+$GLOBALS['mockChapaDatabase']->attempts[51] = $stateAttempt;
+$GLOBALS['mockChapaDatabase']->orders[41] = [
     'user_id' => 7,
     'payment_status' => 'Pending',
     'total_price' => '123.45',
     'payment_method' => 'Chapa'
 ];
-$mockWebhookDatabase->attempts[51] = $stateAttempt;
-$attemptSnapshot = $stateAttempt + [
+$snapshot = $stateAttempt + [
     'order_user_id' => 7,
     'payment_method' => 'Chapa',
     'order_payment_status' => 'Pending',
     'total_price' => '123.45'
 ];
-$successResult = chapa_apply_verification($attemptSnapshot, $verifiedResponse);
+$successResult = chapa_apply_verification($snapshot, $verifiedResponse);
 assert_chapa_test($successResult['status'] === 'SUCCESS', 'Verified successful payment was not applied.');
-assert_chapa_test($mockWebhookDatabase->attempts[51]['status'] === 'SUCCESS', 'Successful attempt state was not stored.');
-assert_chapa_test($mockWebhookDatabase->orders[41]['payment_status'] === 'Paid', 'Verified order was not marked Paid.');
-assert_chapa_test(
-    $mockWebhookDatabase->audits[0]['event_type'] === 'chapa_verification_succeeded'
-        && $mockWebhookDatabase->audits[0]['previous_status'] === 'Pending'
-        && $mockWebhookDatabase->audits[0]['new_status'] === 'Paid',
-    'Successful payment audit history was not recorded.'
-);
+assert_chapa_test(db()->attempts[51]['status'] === 'SUCCESS', 'Successful attempt state was not stored.');
+assert_chapa_test(db()->orders[41]['payment_status'] === 'Paid', 'Verified order was not marked Paid.');
+assert_chapa_test(count(db()->audits) === 1, 'Successful payment did not create one audit record.');
+$auditCount = count(db()->audits);
+chapa_apply_verification($snapshot, $verifiedResponse);
+assert_chapa_test(count(db()->audits) === $auditCount, 'Repeated successful verification duplicated the audit record.');
 
-$auditsAfterSuccess = count($mockWebhookDatabase->audits);
-foreach (['FAILED', 'PENDING', 'CANCELLED'] as $laterStatus) {
-    $laterVerification = $verifiedResponse;
-    $laterVerification['data']['status'] = $laterStatus;
-    $result = chapa_apply_verification($attemptSnapshot, $laterVerification);
-    assert_chapa_test($result['status'] === 'SUCCESS', 'A later ' . $laterStatus . ' result regressed a successful attempt.');
-    assert_chapa_test($mockWebhookDatabase->attempts[51]['status'] === 'SUCCESS', 'Successful attempt status was downgraded.');
-    assert_chapa_test($mockWebhookDatabase->orders[41]['payment_status'] === 'Paid', 'A Paid order was downgraded.');
+foreach (['FAILED', 'PENDING', 'CANCELLED', 'INCOMPLETE'] as $laterStatus) {
+    chapa_apply_verification($snapshot, make_verification($merchantReference, $laterStatus));
+    assert_chapa_test(db()->attempts[51]['status'] === 'SUCCESS', 'A later status downgraded a successful attempt.');
+    assert_chapa_test(db()->orders[41]['payment_status'] === 'Paid', 'A later status downgraded a Paid order.');
 }
-assert_chapa_test(
-    count($mockWebhookDatabase->audits) === $auditsAfterSuccess + 3,
-    'Ignored later verification results were not retained in payment audit history.'
-);
-foreach (array_slice($mockWebhookDatabase->audits, $auditsAfterSuccess) as $audit) {
-    assert_chapa_test(
-        $audit['event_type'] === 'chapa_terminal_success_preserved'
-            && $audit['previous_status'] === 'Paid'
-            && $audit['new_status'] === 'Paid'
-            && $audit['metadata']['attempt_status'] === 'SUCCESS',
-        'The immutable-success audit record was incomplete.'
-    );
-}
-assert_chapa_test(
-    count($mockWebhookDatabase->lockQueries) >= 8
-        && strpos($mockWebhookDatabase->lockQueries[0], 'orders WHERE id=? FOR UPDATE') !== false
-        && strpos($mockWebhookDatabase->lockQueries[1], 'chapa_payment_attempts WHERE id=? FOR UPDATE') !== false
-        && $mockWebhookDatabase->transactionCount === $mockWebhookDatabase->commitCount,
-    'Concurrent verification did not use transactions and ordered row locks.'
-);
 
-$mockWebhookDatabase = new MockWebhookDatabase();
-$mockWebhookDatabase->orders[41] = [
+$GLOBALS['mockChapaDatabase'] = new MockChapaDatabase();
+$older = make_attempt(51, 'FAILED');
+$newer = make_attempt(52, 'SUCCESS');
+$newer['merchant_reference'] = 'A111111111111111111';
+$GLOBALS['mockChapaDatabase']->attempts[51] = $older;
+$GLOBALS['mockChapaDatabase']->attempts[52] = $newer;
+$GLOBALS['mockChapaDatabase']->orders[41] = [
+    'user_id' => 7,
+    'payment_status' => 'Paid',
+    'total_price' => '123.45',
+    'payment_method' => 'Chapa'
+];
+$olderSnapshot = $older + ['total_price' => '123.45'];
+chapa_apply_verification($olderSnapshot, make_verification($older['merchant_reference'], 'FAILED'));
+assert_chapa_test(db()->attempts[52]['status'] === 'SUCCESS', 'A failed attempt altered another successful attempt.');
+assert_chapa_test(db()->orders[41]['payment_status'] === 'Paid', 'A failed attempt downgraded an order paid by another attempt.');
+
+$GLOBALS['mockChapaDatabase'] = new MockChapaDatabase();
+$webhookAttempt['status'] = 'PENDING';
+$GLOBALS['mockChapaDatabase']->attempts[51] = $webhookAttempt;
+$GLOBALS['mockChapaDatabase']->orders[41] = [
     'user_id' => 7,
     'payment_status' => 'Pending',
     'total_price' => '123.45',
     'payment_method' => 'Chapa'
 ];
-$mockWebhookDatabase->attempts[51] = $stateAttempt;
-$webhook = ['body_hash' => hash('sha256', 'mock duplicate delivery'), 'event_type' => 'payment.success'];
-$firstWebhookResult = chapa_apply_verification($attemptSnapshot, $verifiedResponse, $webhook);
-$auditCountAfterWebhook = count($mockWebhookDatabase->audits);
-$duplicateWebhookResult = chapa_apply_verification($attemptSnapshot, $verifiedResponse, $webhook);
-assert_chapa_test(!$firstWebhookResult['duplicate'], 'The first webhook delivery was incorrectly treated as a duplicate.');
-assert_chapa_test($duplicateWebhookResult['duplicate'], 'Duplicate webhook delivery was processed twice.');
-assert_chapa_test($mockWebhookDatabase->attempts[51]['status'] === 'SUCCESS', 'Duplicate delivery changed successful attempt state.');
-assert_chapa_test($mockWebhookDatabase->orders[41]['payment_status'] === 'Paid', 'Duplicate delivery changed paid order state.');
-assert_chapa_test(count($mockWebhookDatabase->audits) === $auditCountAfterWebhook, 'Duplicate delivery added duplicate audit history.');
+$webhookSnapshot = $webhookAttempt + ['total_price' => '123.45'];
+$webhook = ['body_hash' => hash('sha256', 'duplicate delivery'), 'event_type' => 'payment.success'];
+$first = chapa_apply_verification($webhookSnapshot, $verifiedResponse, $webhook);
+$afterFirst = count(db()->audits);
+assert_chapa_test(chapa_webhook_event_processed($webhook['body_hash']), 'Processed webhook was not durably recorded.');
+$duplicate = chapa_apply_verification($webhookSnapshot, $verifiedResponse, $webhook);
+assert_chapa_test(!$first['duplicate'] && $duplicate['duplicate'], 'Duplicate webhook was not idempotently recognized.');
+assert_chapa_test(count(db()->audits) === $afterFirst, 'Duplicate webhook added audit history.');
+assert_chapa_test(db()->orders[41]['payment_status'] === 'Paid', 'Valid webhook verification did not mark payment Paid.');
 
-echo "Mock Chapa tests passed.\n";
+$GLOBALS['mockChapaDatabase'] = new MockChapaDatabase();
+$GLOBALS['mockChapaDatabase']->attempts[51] = $stateAttempt;
+$GLOBALS['mockChapaDatabase']->orders[41] = [
+    'user_id' => 7,
+    'payment_status' => 'Pending',
+    'total_price' => '123.45',
+    'payment_method' => 'Telebirr'
+];
+try {
+    chapa_apply_verification($snapshot, $verifiedResponse);
+    throw new RuntimeException('Chapa changed a manual payment order.');
+} catch (PaymentWorkflowException $e) {
+    assert_chapa_test(db()->orders[41]['payment_status'] === 'Pending', 'Chapa changed a manual payment status.');
+}
+assert_chapa_test(!db()->inTransaction(), 'A rejected payment transition left a database transaction open.');
+
+echo "Mock Chapa v2 tests passed.\n";

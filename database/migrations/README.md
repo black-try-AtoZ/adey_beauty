@@ -28,6 +28,13 @@ state, and signed-webhook payload hash. Do not populate them manually or
 delete their rows as part of normal order management. The application adds
 verification events to the existing append-style `payment_audit_log`.
 
+The Chapa API v2 application update does not require migration 004:
+`chapa_payment_attempts` already supports multiple rows per order and has
+unique merchant references, Chapa references, and idempotency keys, plus mode,
+status, checkout URL, and timestamps. No migration is part of the local code
+update, and this migration guide does not instruct production operators to
+re-run migration 003.
+
 To confirm the migration without changing data:
 
 ```sql

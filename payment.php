@@ -234,7 +234,7 @@ require 'includes/header.php';
 <input type="hidden" name="csrf" value="<?=e(csrf_token())?>">
 <?php if($telebirrEnabled): ?><label class="payment-option"><input type="radio" name="payment_method" value="Telebirr" checked><span><strong>Telebirr</strong><small>Manual mobile money payment</small></span></label><?php endif; ?>
 <?php if($cbeEnabled): ?><label class="payment-option"><input type="radio" name="payment_method" value="CBE Birr" <?=!$telebirrEnabled?'checked':''?>><span><strong>CBE Birr</strong><small>Manual Commercial Bank of Ethiopia mobile payment</small></span></label><?php endif; ?>
-<?php if($chapaEnabled): ?><label class="payment-option"><input type="radio" name="payment_method" value="Chapa"><span><strong>Chapa</strong><small>Secure hosted checkout (Test Mode)</small></span></label><?php else: ?><label class="payment-option"><input type="radio" disabled><span><strong>Chapa</strong><small>Test Mode is not configured yet</small></span></label><?php endif; ?>
+<?php if($chapaEnabled): ?><label class="payment-option"><input type="radio" name="payment_method" value="Chapa"><span><strong>Chapa</strong><small>Secure hosted checkout (<?=e(ucfirst(chapa_mode()))?> Mode)</small></span></label><?php else: ?><label class="payment-option"><input type="radio" disabled><span><strong>Chapa</strong><small>Set CHAPA_MODE and its matching private key to enable checkout</small></span></label><?php endif; ?>
 <label class="payment-option"><input type="radio" name="payment_method" value="Cash on Delivery" <?=(!$telebirrEnabled&&!$cbeEnabled)?'checked':''?>><span><strong>Cash on Delivery</strong><small>Available for supported delivery areas</small></span></label>
 <button class="btn">Continue</button></form></div>
 <?php require 'includes/footer.php'; ?>

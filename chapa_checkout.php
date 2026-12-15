@@ -51,7 +51,7 @@ require __DIR__ . '/includes/header.php';
     <?php if ($error !== ''): ?><div class="alert alert-error"><?=e($error)?></div><?php endif; ?>
     <section class="panel">
         <p>Order #<?=(int)$orderId?> — <?=money($order['total_price'])?></p>
-        <?php if ($latestAttempt && in_array($latestAttempt['status'], ['PENDING', 'INITIALIZING'], true)): ?>
+        <?php if ($latestAttempt && in_array($latestAttempt['status'], ['PENDING', 'AUTH_NEEDED', 'INITIALIZING'], true)): ?>
             <p class="alert alert-info">Payment is pending. Continue to the hosted checkout or return here after completing payment. Your order is not marked Paid until Chapa confirms it.</p>
         <?php elseif ($latestAttempt && $latestAttempt['status'] === 'VERIFICATION_MISMATCH'): ?>
             <p class="alert alert-error">We could not confirm this payment with Chapa. The order has not been marked Paid. Please contact the store before trying again.</p>
@@ -59,9 +59,9 @@ require __DIR__ . '/includes/header.php';
             <p class="alert alert-error">The previous payment attempt is <?=e(strtolower($latestAttempt['status']))?>. You can safely retry below.</p>
         <?php endif; ?>
         <?php if (!chapa_checkout_available()): ?>
-            <p class="alert alert-error">Chapa Test Mode is not configured. Please choose another payment method or contact the store.</p>
+            <p class="alert alert-error">Chapa is not configured for <?=e(strtoupper(chapa_mode() ?? 'selected'))?> mode. Set CHAPA_MODE, its matching private key, CHAPA_WEBHOOK_SECRET, and APP_URL in the server environment.</p>
         <?php elseif (!$latestAttempt || chapa_retryable_attempt_status($latestAttempt['status'])
-            || in_array($latestAttempt['status'], ['PENDING', 'INITIALIZING'], true)): ?>
+            || in_array($latestAttempt['status'], ['PENDING', 'AUTH_NEEDED', 'INITIALIZING'], true)): ?>
             <form method="post">
                 <input type="hidden" name="csrf" value="<?=e(csrf_token())?>">
                 <button class="btn full" type="submit">Continue to Chapa secure checkout</button>

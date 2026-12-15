@@ -9,16 +9,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $attempt = $attemptId === false ? null : chapa_attempt_by_id((int)$attemptId);
 } else {
     $merchantReference = $_GET['ref'] ?? '';
-    $attempt = null;
-    if (is_string($merchantReference) && $merchantReference !== '') {
-        $stmt = db()->prepare(
-            'SELECT a.*,o.user_id AS order_user_id,o.payment_method,o.payment_status AS order_payment_status,o.total_price
-             FROM chapa_payment_attempts a JOIN orders o ON o.id=a.order_id
-             WHERE a.merchant_reference=?'
-        );
-        $stmt->execute([$merchantReference]);
-        $attempt = $stmt->fetch() ?: null;
-    }
+    $attempt = is_string($merchantReference) && $merchantReference !== ''
+        ? chapa_attempt_by_reference($merchantReference)
+        : null;
 }
 
 if (!$attempt || !user_order_access(['user_id' => $attempt['order_user_id'] ?? 0])) {
@@ -31,20 +24,33 @@ if ($attempt['payment_method'] !== 'Chapa') {
 }
 
 try {
-    $verification = chapa_verify_payment($attempt['merchant_reference']);
+    $reference = $attempt['chapa_reference'] ?: $attempt['merchant_reference'];
+    $verification = chapa_verify_payment($reference);
     $result = chapa_apply_verification($attempt, $verification);
-    if ($result['status'] === 'SUCCESS') {
-        flash('Payment confirmed by Chapa.', 'success');
-    } elseif ($result['status'] === 'VERIFICATION_MISMATCH') {
-        flash('Chapa payment details could not be matched. The order has not been marked Paid.', 'error');
-    } elseif (in_array($result['status'], ['FAILED', 'CANCELLED', 'INCOMPLETE', 'BLOCKED'], true)) {
-        flash('Chapa reports that this payment did not complete. You can retry from the order page.', 'error');
+    switch ($result['status']) {
+        case 'SUCCESS':
+            flash('Payment confirmed for order #' . (int)$attempt['order_id'] . '.', 'success');
+            break;
+        case 'PENDING':
+        case 'AUTH_NEEDED':
+            flash('Payment for order #' . (int)$attempt['order_id'] . ' is awaiting confirmation.', 'info');
+            break;
+        case 'FAILED':
+        case 'BLOCKED':
+            flash('Chapa reports that payment for order #' . (int)$attempt['order_id'] . ' failed. You can retry from the order page.', 'error');
+            break;
+        case 'CANCELLED':
+            flash('Payment for order #' . (int)$attempt['order_id'] . ' was cancelled. You can retry from the order page.', 'error');
+            break;
+        case 'INCOMPLETE':
+            flash('Payment for order #' . (int)$attempt['order_id'] . ' was not completed. You can retry from the order page.', 'error');
+            break;
+        default:
+            flash('Chapa payment details could not be matched to order #' . (int)$attempt['order_id'] . '. The order has not been marked Paid.', 'error');
+            break;
     }
-} catch (ChapaVerificationException $e) {
-    error_log('Chapa verification response was invalid.');
-    flash('Chapa could not confirm this payment. The order has not been marked Paid.', 'error');
 } catch (Throwable $e) {
     error_log('Chapa return verification failed.');
-    flash('Payment verification is still pending. Please check again shortly.', 'error');
+    flash('Chapa could not confirm payment for order #' . (int)$attempt['order_id'] . '. Check the order status again shortly.', 'error');
 }
 redirect('order.php?id=' . (int)$attempt['order_id']);
