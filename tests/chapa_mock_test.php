@@ -606,6 +606,60 @@ $attempt['merchant_reference'] = $merchantReference;
 $attempt['total_price'] = '123.45';
 assert_chapa_test(chapa_validate_verification($result, $attempt)['status'] === 'SUCCESS', 'Valid v2 verification failed.');
 
+$amountFormatAttempt = $attempt;
+$amountFormatAttempt['total_price'] = '1737.00';
+$amountFormatAttempt['amount_minor'] = 173700;
+$integerAmountVerification = make_verification($merchantReference);
+$integerAmountVerification['data']['amount'] = 173700;
+assert_chapa_test(
+    chapa_validate_verification($integerAmountVerification, $amountFormatAttempt)['status'] === 'SUCCESS',
+    'The documented integer cents amount was rejected.'
+);
+$stringAmountVerification = $integerAmountVerification;
+$stringAmountVerification['data']['amount'] = '173700';
+assert_chapa_test(
+    chapa_validate_verification($stringAmountVerification, $amountFormatAttempt)['status'] === 'SUCCESS',
+    'A numeric-string cents amount was rejected.'
+);
+
+$amountDiagnosticLog = tempnam(sys_get_temp_dir(), 'chapa_amount_test_');
+assert_chapa_test(is_string($amountDiagnosticLog), 'Could not create a temporary amount diagnostic log.');
+$previousErrorLog = ini_get('error_log');
+ini_set('error_log', $amountDiagnosticLog);
+try {
+    $majorUnitAmountVerification = $integerAmountVerification;
+    $majorUnitAmountVerification['data']['amount'] = '1737.00';
+    $majorUnitAmountVerification['data']['customer'] = [
+        'first_name' => 'DO_NOT_LOG_CUSTOMER_NAME',
+        'email' => 'do-not-log@example.test',
+        'phone_number' => 'DO_NOT_LOG_PHONE'
+    ];
+    $majorUnitAmountVerification['data']['chapa_reference'] = 'DO_NOT_LOG_PAYMENT_REFERENCE';
+    try {
+        chapa_validate_verification($majorUnitAmountVerification, $amountFormatAttempt);
+        throw new RuntimeException('An undocumented major-unit amount was accepted.');
+    } catch (ChapaVerificationException $e) {
+        assert_chapa_test($e->getMessage() === 'amount_mismatch', 'A major-unit amount failed for the wrong reason.');
+    }
+    $amountDiagnostic = file_get_contents($amountDiagnosticLog);
+    assert_chapa_test(
+        strpos($amountDiagnostic, 'provider_amount=1737.00 provider_amount_type=string') !== false
+            && strpos($amountDiagnostic, 'expected_amount_minor=173700') !== false
+            && strpos($amountDiagnostic, 'parsed_provider_amount_minor=unparseable') !== false
+            && strpos($amountDiagnostic, 'currency=ETB merchant_reference_matches=true') !== false,
+        'The amount mismatch diagnostic omitted the requested sanitized fields.'
+    );
+    foreach (['DO_NOT_LOG_CUSTOMER_NAME', 'do-not-log@example.test', 'DO_NOT_LOG_PHONE', 'DO_NOT_LOG_PAYMENT_REFERENCE'] as $sensitiveValue) {
+        assert_chapa_test(
+            strpos($amountDiagnostic, $sensitiveValue) === false,
+            'The amount mismatch diagnostic included sensitive verification response data.'
+        );
+    }
+} finally {
+    ini_set('error_log', $previousErrorLog);
+    unlink($amountDiagnosticLog);
+}
+
 foreach ([
     ['field' => 'amount', 'value' => 12344, 'error' => 'amount_mismatch'],
     ['field' => 'currency', 'value' => 'USD', 'error' => 'currency_mismatch'],

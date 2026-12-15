@@ -65,6 +65,45 @@ function chapa_parse_minor_units($amount) {
     return $minor;
 }
 
+function chapa_log_verification_amount_mismatch(array $data, array $attempt) {
+    $providerAmount = $data['amount'] ?? null;
+    $providerAmountValue = 'unavailable';
+    if (is_int($providerAmount)) {
+        $providerAmountValue = (string)$providerAmount;
+    } elseif (is_float($providerAmount) && is_finite($providerAmount)) {
+        $encodedAmount = json_encode($providerAmount, JSON_PRESERVE_ZERO_FRACTION);
+        $providerAmountValue = is_string($encodedAmount) ? $encodedAmount : 'unavailable';
+    } elseif (is_string($providerAmount)
+        && strlen($providerAmount) <= 64
+        && preg_match('/\A[0-9]+(?:\.[0-9]+)?\z/', $providerAmount)) {
+        $providerAmountValue = $providerAmount;
+    }
+
+    $parsedAmount = 'unavailable';
+    try {
+        $parsedAmount = (string)chapa_parse_minor_units($providerAmount);
+    } catch (ChapaVerificationException $e) {
+        $parsedAmount = 'unparseable';
+    }
+
+    $currency = $data['currency'] ?? null;
+    $safeCurrency = is_string($currency) && preg_match('/\A[A-Z]{3}\z/', $currency)
+        ? $currency
+        : 'unavailable';
+    $merchantReference = $data['merchant_reference'] ?? null;
+    $merchantReferenceMatches = is_string($merchantReference)
+        && hash_equals((string)($attempt['merchant_reference'] ?? ''), $merchantReference);
+
+    error_log(
+        'Chapa verification amount mismatch: provider_amount=' . $providerAmountValue
+        . ' provider_amount_type=' . gettype($providerAmount)
+        . ' expected_amount_minor=' . (int)($attempt['amount_minor'] ?? 0)
+        . ' parsed_provider_amount_minor=' . $parsedAmount
+        . ' currency=' . $safeCurrency
+        . ' merchant_reference_matches=' . ($merchantReferenceMatches ? 'true' : 'false')
+    );
+}
+
 function chapa_phone_number($phone) {
     $phone = preg_replace('/[\s().-]+/', '', trim((string)$phone));
     if (preg_match('/\A0[79][0-9]{8}\z/', $phone)) {
@@ -534,10 +573,12 @@ function chapa_validate_verification(array $response, array $attempt) {
         $expectedAmount = chapa_amount_minor((string)($attempt['total_price'] ?? ''));
         $verifiedAmount = chapa_parse_minor_units($data['amount'] ?? null);
     } catch (ChapaException $e) {
+        chapa_log_verification_amount_mismatch($data, $attempt);
         throw new ChapaVerificationException('amount_mismatch');
     }
     if ($expectedAmount !== (int)$attempt['amount_minor']
         || $verifiedAmount !== (int)$attempt['amount_minor']) {
+        chapa_log_verification_amount_mismatch($data, $attempt);
         throw new ChapaVerificationException('amount_mismatch');
     }
     if (($data['currency'] ?? null) !== 'ETB' || ($attempt['currency'] ?? null) !== 'ETB') {
