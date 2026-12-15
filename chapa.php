@@ -331,14 +331,12 @@ function chapa_validate_checkout_url($url) {
     $pathPresent = $path !== null;
     $pathLength = $pathPresent ? strlen($path) : 0;
     $segmentPath = $path ?? '';
-    if ($segmentPath !== '' && $segmentPath[0] === '/') {
+    $pathStartsWithSlash = $pathPresent && $path !== '' && $path[0] === '/';
+    if ($pathStartsWithSlash) {
         $segmentPath = substr($segmentPath, 1);
     }
-    if ($segmentPath !== '' && substr($segmentPath, -1) === '/') {
-        $segmentPath = substr($segmentPath, 0, -1);
-    }
     $pathSegments = $segmentPath === '' ? [] : explode('/', $segmentPath);
-    $pathHasEmptySegment = in_array('', $pathSegments, true);
+    $pathHasEmptySegment = in_array('', $pathSegments, true) || $path === '/';
     $pathHasDotSegment = false;
     foreach ($pathSegments as $pathSegment) {
         if ($pathSegment === '.' || $pathSegment === '..') {
@@ -349,15 +347,28 @@ function chapa_validate_checkout_url($url) {
     $pathUsesPercentEncoding = $pathPresent && strpos($path, '%') !== false;
     $pathContainsOnlyUnreservedCharacters = $pathPresent
         && preg_match('/\A[A-Za-z0-9._~-]*\z/', str_replace('/', '', $path)) === 1;
-    $pathSegmentCount = count($pathSegments);
-    $finalSegment = $pathSegmentCount > 0 ? $pathSegments[$pathSegmentCount - 1] : '';
+    $countedSegments = $pathSegments;
+    if ($pathLength > 1 && substr($path, -1) === '/' && $countedSegments) {
+        array_pop($countedSegments);
+    }
+    $pathSegmentCount = count($countedSegments);
+    $finalSegment = $pathSegments ? $pathSegments[count($pathSegments) - 1] : '';
     $finalSegmentLength = strlen($finalSegment);
     $finalSegmentMatchesReferencePattern = preg_match('/\A[A-Za-z0-9_-]+\z/', $finalSegment) === 1;
+    $pathMatches = $pathPresent
+        && $pathStartsWithSlash
+        && $pathLength <= 512
+        && $pathSegmentCount >= 1
+        && $pathSegmentCount <= 8
+        && !$pathHasEmptySegment
+        && !$pathHasDotSegment
+        && !$pathUsesPercentEncoding
+        && $pathContainsOnlyUnreservedCharacters
+        && $finalSegmentLength <= 255
+        && $finalSegmentMatchesReferencePattern;
     $hasUserInfo = is_array($parts) && (isset($parts['user']) || isset($parts['pass']));
     $hasQuery = is_array($parts) && isset($parts['query']);
     $hasFragment = is_array($parts) && isset($parts['fragment']);
-    $pathMatches = is_array($parts)
-        && preg_match('/\A\/[A-Za-z0-9_-]+\/?\z/', $parts['path'] ?? '') === 1;
     $scheme = is_array($parts) && is_string($parts['scheme'] ?? null) ? $parts['scheme'] : null;
     $hostname = is_array($parts) && is_string($parts['host'] ?? null) ? $parts['host'] : null;
     $isValid = is_array($parts)
@@ -381,7 +392,6 @@ function chapa_validate_checkout_url($url) {
             . ' has_userinfo=' . ($hasUserInfo ? 'true' : 'false')
             . ' has_query=' . ($hasQuery ? 'true' : 'false')
             . ' has_fragment=' . ($hasFragment ? 'true' : 'false')
-            . ' path_matches_single_segment=' . ($pathMatches ? 'true' : 'false')
             . ' path_present=' . ($pathPresent ? 'true' : 'false')
             . ' path_length=' . $pathLength
             . ' path_segment_count=' . $pathSegmentCount
@@ -391,6 +401,7 @@ function chapa_validate_checkout_url($url) {
             . ' path_contains_only_unreserved_characters=' . ($pathContainsOnlyUnreservedCharacters ? 'true' : 'false')
             . ' final_segment_length=' . $finalSegmentLength
             . ' final_segment_matches_reference_pattern=' . ($finalSegmentMatchesReferencePattern ? 'true' : 'false')
+            . ' path_matches_allowed_structure=' . ($pathMatches ? 'true' : 'false')
         );
         throw new ChapaException('Chapa returned an invalid checkout address.');
     }

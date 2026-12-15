@@ -438,31 +438,64 @@ $checkoutDiagnosticLog = tempnam(sys_get_temp_dir(), 'chapa_url_test_');
 assert_chapa_test(is_string($checkoutDiagnosticLog), 'Could not create a temporary checkout diagnostic log.');
 $previousErrorLog = ini_get('error_log');
 ini_set('error_log', $checkoutDiagnosticLog);
+$nestedReference = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+$nestedPath = '/payment/session/hosted/' . $nestedReference;
+$nestedUrl = 'https://checkout.chapa.global' . $nestedPath;
+$eightSegmentUrl = 'https://checkout.chapa.global/a/b/c/d/e/f/g/' . $nestedReference;
+$maximumLengthUrl = 'https://checkout.chapa.global/' . str_repeat('a', 255) . '/' . str_repeat('b', 255);
+$moreThanEightSegmentsPath = '/a/b/c/d/e/f/g/h/i/ref';
+$overlongPath = '/' . str_repeat('a', 255) . '/b/' . str_repeat('c', 255);
+$overlongReference = str_repeat('r', 256);
 try {
+    assert_chapa_test(
+        chapa_validate_checkout_url('https://checkout.chapa.global/CH0Vn2VASWCi')
+            === 'https://checkout.chapa.global/CH0Vn2VASWCi',
+        'The documented single-segment Chapa URL was rejected.'
+    );
+    assert_chapa_test(chapa_validate_checkout_url($nestedUrl) === $nestedUrl, 'A valid four-segment Chapa URL was rejected.');
+    assert_chapa_test(chapa_validate_checkout_url($eightSegmentUrl) === $eightSegmentUrl, 'An eight-segment Chapa URL was rejected.');
+    assert_chapa_test(
+        chapa_validate_checkout_url($maximumLengthUrl) === $maximumLengthUrl,
+        'A checkout path at the maximum supported length was rejected.'
+    );
+    assert_chapa_test(
+        chapa_checkout_reference($nestedUrl) === $nestedReference,
+        'The final reference was not extracted from a nested checkout path.'
+    );
+
     foreach ([
-        ['https://checkout.chapa.global/CH0Vn2VASWCi', true],
-        ['https://unexpected.example/host-token', false],
-        ['http://checkout.chapa.global/CH0Vn2VASWCi', false],
-        ['https://checkout.chapa.global.evil.test/CH-1', false],
-        ['https://checkout.chapa.global/query-path-token?redirect=private-query-value', false],
-        ['https://checkout.chapa.global/segment-one/segment-two', false],
-        ['https://checkout.chapa.global/..', false],
-        ['https://checkout.chapa.global/encoded%2Freference', false],
-        ['https://private-user:private-password@checkout.chapa.global/userinfo-token', false]
-    ] as [$url, $valid]) {
+        'https://unexpected.example/host-token',
+        'http://checkout.chapa.global/CH0Vn2VASWCi',
+        'https://checkout.chapa.global/path-token?redirect=private-query-value',
+        'https://checkout.chapa.global/path-token#private-fragment-value',
+        'https://private-user:private-password@checkout.chapa.global/userinfo-token',
+        'https://checkout.chapa.global/a//b',
+        'https://checkout.chapa.global/a/./ref',
+        'https://checkout.chapa.global/a/../ref',
+        'https://checkout.chapa.global/encoded%2Fvalue',
+        'https://checkout.chapa.global/order/ref.with.dot',
+        'https://checkout.chapa.global/' . $overlongReference,
+        'https://checkout.chapa.global' . $moreThanEightSegmentsPath,
+        'https://checkout.chapa.global' . $overlongPath,
+        $nestedUrl . '?source=private-query-value'
+    ] as $url) {
         try {
-            $result = chapa_validate_checkout_url($url);
-            assert_chapa_test($valid && $result === $url, 'An unexpected checkout URL was accepted.');
+            chapa_validate_checkout_url($url);
+            throw new RuntimeException('An invalid checkout URL was accepted.');
         } catch (ChapaException $e) {
-            assert_chapa_test(!$valid, 'A valid checkout URL was rejected.');
+            assert_chapa_test(
+                $e->getMessage() === 'Chapa returned an invalid checkout address.',
+                'An invalid checkout URL failed for an unexpected reason.'
+            );
         }
     }
     $checkoutDiagnostics = file_get_contents($checkoutDiagnosticLog);
     assert_chapa_test(
         strpos($checkoutDiagnostics, 'hostname=unexpected.example') !== false
             && strpos($checkoutDiagnostics, 'has_query=true') !== false
+            && strpos($checkoutDiagnostics, 'has_fragment=true') !== false
             && strpos($checkoutDiagnostics, 'has_userinfo=true') !== false
-            && strpos($checkoutDiagnostics, 'path_matches_single_segment=false') !== false,
+            && strpos($checkoutDiagnostics, 'path_matches_allowed_structure=false') !== false,
         'Checkout URL rejection diagnostics omitted parsed validation metadata.'
     );
     assert_chapa_test(
@@ -471,44 +504,79 @@ try {
             'path_present=true path_length=13 path_segment_count=1 path_has_empty_segment=false'
             . ' path_has_dot_segment=false path_uses_percent_encoding=false'
             . ' path_contains_only_unreserved_characters=true final_segment_length=12'
-            . ' final_segment_matches_reference_pattern=true'
+            . ' final_segment_matches_reference_pattern=true path_matches_allowed_structure=true'
         ) !== false,
         'Single-segment checkout path metadata was incorrect.'
     );
     assert_chapa_test(
         strpos(
             $checkoutDiagnostics,
-            'path_present=true path_length=24 path_segment_count=2 path_has_empty_segment=false'
+            'path_present=true path_length=60 path_segment_count=4 path_has_empty_segment=false'
             . ' path_has_dot_segment=false path_uses_percent_encoding=false'
-            . ' path_contains_only_unreserved_characters=true final_segment_length=11'
-            . ' final_segment_matches_reference_pattern=true'
+            . ' path_contains_only_unreserved_characters=true final_segment_length=36'
+            . ' final_segment_matches_reference_pattern=true path_matches_allowed_structure=true'
         ) !== false,
-        'Multi-segment checkout path metadata was incorrect.'
+        'Four-segment checkout path metadata was incorrect.'
     );
     assert_chapa_test(
         strpos(
             $checkoutDiagnostics,
-            'path_present=true path_length=3 path_segment_count=1 path_has_empty_segment=false'
+            'path_present=true path_length=8 path_segment_count=3 path_has_empty_segment=false'
             . ' path_has_dot_segment=true path_uses_percent_encoding=false'
-            . ' path_contains_only_unreserved_characters=true final_segment_length=2'
-            . ' final_segment_matches_reference_pattern=false'
+            . ' path_contains_only_unreserved_characters=true final_segment_length=3'
+            . ' final_segment_matches_reference_pattern=true path_matches_allowed_structure=false'
         ) !== false,
         'Dot-segment checkout path metadata was incorrect.'
     );
     assert_chapa_test(
         strpos(
             $checkoutDiagnostics,
-            'path_present=true path_length=20 path_segment_count=1 path_has_empty_segment=false'
+            'path_present=true path_length=5 path_segment_count=3 path_has_empty_segment=true'
+            . ' path_has_dot_segment=false path_uses_percent_encoding=false'
+            . ' path_contains_only_unreserved_characters=true final_segment_length=1'
+            . ' final_segment_matches_reference_pattern=true path_matches_allowed_structure=false'
+        ) !== false,
+        'Empty-segment checkout path metadata was incorrect.'
+    );
+    assert_chapa_test(
+        strpos(
+            $checkoutDiagnostics,
+            'path_present=true path_length=16 path_segment_count=1 path_has_empty_segment=false'
             . ' path_has_dot_segment=false path_uses_percent_encoding=true'
-            . ' path_contains_only_unreserved_characters=false final_segment_length=19'
-            . ' final_segment_matches_reference_pattern=false'
+            . ' path_contains_only_unreserved_characters=false final_segment_length=15'
+            . ' final_segment_matches_reference_pattern=false path_matches_allowed_structure=false'
         ) !== false,
         'Percent-encoded checkout path metadata was incorrect.'
     );
+    assert_chapa_test(
+        strpos(
+            $checkoutDiagnostics,
+            'path_present=true path_length=514 path_segment_count=3 path_has_empty_segment=false'
+            . ' path_has_dot_segment=false path_uses_percent_encoding=false'
+            . ' path_contains_only_unreserved_characters=true final_segment_length=255'
+            . ' final_segment_matches_reference_pattern=true path_matches_allowed_structure=false'
+        ) !== false,
+        'Overlong checkout path metadata was incorrect.'
+    );
+    assert_chapa_test(
+        strpos($checkoutDiagnostics, 'path_segment_count=10') !== false,
+        'The excessive path segment count was not logged.'
+    );
+    assert_chapa_test(
+        strpos(
+            $checkoutDiagnostics,
+            'path_length=257 path_segment_count=1 path_has_empty_segment=false'
+            . ' path_has_dot_segment=false path_uses_percent_encoding=false'
+            . ' path_contains_only_unreserved_characters=true final_segment_length=256'
+            . ' final_segment_matches_reference_pattern=true path_matches_allowed_structure=false'
+        ) !== false,
+        'The oversized final reference length was not logged.'
+    );
     foreach ([
-        'CH0Vn2VASWCi', 'host-token', 'query-path-token', 'private-query-value',
-        'segment-one', 'segment-two', 'encoded%2Freference', 'private-user',
-        'private-password', 'userinfo-token'
+        'CH0Vn2VASWCi', $nestedReference, 'host-token', 'path-token', 'private-query-value',
+        'private-fragment-value', 'user-info-token', 'userinfo-token', 'a//b', 'a/./ref',
+        'a/../ref', 'encoded%2Fvalue', 'ref.with.dot', $moreThanEightSegmentsPath,
+        $overlongPath, $overlongReference, str_repeat('a', 32), str_repeat('c', 32)
     ] as $sensitiveValue) {
         assert_chapa_test(
             strpos($checkoutDiagnostics, $sensitiveValue) === false,
