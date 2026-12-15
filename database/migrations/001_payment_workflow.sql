@@ -7,13 +7,26 @@ CREATE TABLE IF NOT EXISTS payment_workflow_migrations (
     applied_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
--- VARCHAR preserves all existing enum values while allowing future payment methods
--- and statuses without reclassifying historical orders.
+-- Keep order payment values constrained while including every method and
+-- status currently persisted by the application.
 ALTER TABLE orders
-    MODIFY COLUMN payment_method VARCHAR(255) NOT NULL;
+    MODIFY COLUMN payment_method ENUM(
+        'Telebirr',
+        'CBE Birr',
+        'Cash on Delivery',
+        'Chapa'
+    ) NOT NULL;
 
 ALTER TABLE orders
-    MODIFY COLUMN payment_status VARCHAR(255) NOT NULL DEFAULT 'Pending';
+    MODIFY COLUMN payment_status ENUM(
+        'Pending',
+        'Paid',
+        'Awaiting Payment',
+        'Rejected',
+        'Failed',
+        'Cancelled',
+        'Incomplete'
+    ) NOT NULL DEFAULT 'Pending';
 
 CREATE TABLE IF NOT EXISTS checkout_idempotency (
     id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
