@@ -327,14 +327,36 @@ function chapa_api_request($method, $path, ?array $payload = null, $idempotencyK
 
 function chapa_validate_checkout_url($url) {
     $parts = parse_url((string)$url);
-    if (!is_array($parts)
-        || ($parts['scheme'] ?? '') !== 'https'
-        || strtolower($parts['host'] ?? '') !== 'checkout.chapa.global'
-        || isset($parts['user'])
-        || isset($parts['pass'])
-        || isset($parts['query'])
-        || isset($parts['fragment'])
-        || !preg_match('/\A\/[A-Za-z0-9_-]+\/?\z/', $parts['path'] ?? '')) {
+    $hasUserInfo = is_array($parts) && (isset($parts['user']) || isset($parts['pass']));
+    $hasQuery = is_array($parts) && isset($parts['query']);
+    $hasFragment = is_array($parts) && isset($parts['fragment']);
+    $pathMatches = is_array($parts)
+        && preg_match('/\A\/[A-Za-z0-9_-]+\/?\z/', $parts['path'] ?? '') === 1;
+    $scheme = is_array($parts) && is_string($parts['scheme'] ?? null) ? $parts['scheme'] : null;
+    $hostname = is_array($parts) && is_string($parts['host'] ?? null) ? $parts['host'] : null;
+    $isValid = is_array($parts)
+        && $scheme === 'https'
+        && strtolower($hostname ?? '') === 'checkout.chapa.global'
+        && !$hasUserInfo
+        && !$hasQuery
+        && !$hasFragment
+        && $pathMatches;
+    if (!$isValid) {
+        $safeScheme = is_string($scheme) && preg_match('/\A[A-Za-z][A-Za-z0-9+.-]*\z/', $scheme)
+            ? $scheme
+            : 'unavailable';
+        $safeHostname = is_string($hostname) && preg_match('/\A[A-Za-z0-9.-]{1,253}\z/', $hostname)
+            ? strtolower($hostname)
+            : 'unavailable';
+        error_log(
+            'Chapa checkout URL rejected: is_string=' . (is_string($url) ? 'true' : 'false')
+            . ' scheme=' . $safeScheme
+            . ' hostname=' . $safeHostname
+            . ' has_userinfo=' . ($hasUserInfo ? 'true' : 'false')
+            . ' has_query=' . ($hasQuery ? 'true' : 'false')
+            . ' has_fragment=' . ($hasFragment ? 'true' : 'false')
+            . ' path_matches_single_segment=' . ($pathMatches ? 'true' : 'false')
+        );
         throw new ChapaException('Chapa returned an invalid checkout address.');
     }
     return (string)$url;

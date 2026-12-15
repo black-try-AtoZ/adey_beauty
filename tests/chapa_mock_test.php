@@ -434,19 +434,47 @@ expect_chapa_error(static function () use ($idempotencyKey) {
         });
 }, 'Chapa returned an invalid JSON response.');
 
-foreach ([
-    ['https://attacker.example/checkout', false],
-    ['http://checkout.chapa.global/CH-1', false],
-    ['https://checkout.chapa.global.evil.test/CH-1', false],
-    ['https://checkout.chapa.global/CH-1?redirect=evil', false],
-    ['https://checkout.chapa.global/CH-1', true]
-] as [$url, $valid]) {
-    try {
-        $result = chapa_validate_checkout_url($url);
-        assert_chapa_test($valid && $result === $url, 'An unexpected checkout URL was accepted.');
-    } catch (ChapaException $e) {
-        assert_chapa_test(!$valid, 'A valid Chapa checkout URL was rejected.');
+$checkoutDiagnosticLog = tempnam(sys_get_temp_dir(), 'chapa_url_test_');
+assert_chapa_test(is_string($checkoutDiagnosticLog), 'Could not create a temporary checkout diagnostic log.');
+$previousErrorLog = ini_get('error_log');
+ini_set('error_log', $checkoutDiagnosticLog);
+try {
+    foreach ([
+        ['https://checkout.chapa.global/CH0Vn2VASWCi', true],
+        ['https://unexpected.example/host-token', false],
+        ['http://checkout.chapa.global/CH-1', false],
+        ['https://checkout.chapa.global.evil.test/CH-1', false],
+        ['https://checkout.chapa.global/query-path-token?redirect=private-query-value', false],
+        ['https://checkout.chapa.global/segment-one/segment-two', false],
+        ['https://private-user:private-password@checkout.chapa.global/userinfo-token', false]
+    ] as [$url, $valid]) {
+        try {
+            $result = chapa_validate_checkout_url($url);
+            assert_chapa_test($valid && $result === $url, 'An unexpected checkout URL was accepted.');
+        } catch (ChapaException $e) {
+            assert_chapa_test(!$valid, 'A valid checkout URL was rejected.');
+        }
     }
+    $checkoutDiagnostics = file_get_contents($checkoutDiagnosticLog);
+    assert_chapa_test(
+        strpos($checkoutDiagnostics, 'hostname=unexpected.example') !== false
+            && strpos($checkoutDiagnostics, 'has_query=true') !== false
+            && strpos($checkoutDiagnostics, 'has_userinfo=true') !== false
+            && strpos($checkoutDiagnostics, 'path_matches_single_segment=false') !== false,
+        'Checkout URL rejection diagnostics omitted parsed validation metadata.'
+    );
+    foreach ([
+        'host-token', 'query-path-token', 'private-query-value', 'segment-one', 'segment-two',
+        'private-user', 'private-password', 'userinfo-token'
+    ] as $sensitiveValue) {
+        assert_chapa_test(
+            strpos($checkoutDiagnostics, $sensitiveValue) === false,
+            'Checkout URL diagnostics included a path, query, or userinfo value.'
+        );
+    }
+} finally {
+    ini_set('error_log', $previousErrorLog);
+    unlink($checkoutDiagnosticLog);
 }
 
 $verifyRequest = null;
