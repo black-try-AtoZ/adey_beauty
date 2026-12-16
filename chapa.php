@@ -65,26 +65,82 @@ function chapa_parse_minor_units($amount) {
     return $minor;
 }
 
+function chapa_diagnostic_numeric_value($value) {
+    if (is_int($value)) {
+        return (string)$value;
+    }
+    if (is_float($value) && is_finite($value)) {
+        $encoded = json_encode($value, JSON_PRESERVE_ZERO_FRACTION);
+        return is_string($encoded) ? $encoded : 'unavailable';
+    }
+    if (is_string($value)
+        && strlen($value) <= 64
+        && preg_match('/\A-?[0-9]+(?:\.[0-9]+)?\z/', $value)) {
+        return $value;
+    }
+    return 'unavailable';
+}
+
+function chapa_diagnostic_nonnegative_minor($value) {
+    if (is_int($value)) {
+        return $value >= 0 ? $value : null;
+    }
+    if (is_float($value)) {
+        return is_finite($value)
+            && $value >= 0
+            && floor($value) === $value
+            && $value <= 9007199254740991
+            ? (int)$value
+            : null;
+    }
+    if (!is_string($value) || strlen($value) > 64 || !preg_match('/\A[0-9]+\z/', $value)) {
+        return null;
+    }
+    $digits = ltrim($value, '0');
+    $digits = $digits === '' ? '0' : $digits;
+    if (strlen($digits) > strlen((string)PHP_INT_MAX)
+        || (strlen($digits) === strlen((string)PHP_INT_MAX) && strcmp($digits, (string)PHP_INT_MAX) > 0)) {
+        return null;
+    }
+    return (int)$digits;
+}
+
+function chapa_log_hosted_initialization_amount(array $payload) {
+    $amount = $payload['amount'] ?? null;
+    $currency = $payload['currency'] ?? null;
+    $safeCurrency = is_string($currency) && preg_match('/\A[A-Z]{3}\z/', $currency)
+        ? $currency
+        : 'unavailable';
+    error_log(
+        'Chapa hosted request amount: amount=' . chapa_diagnostic_numeric_value($amount)
+        . ' amount_type=' . gettype($amount)
+        . ' currency=' . $safeCurrency
+    );
+}
+
 function chapa_log_verification_amount_mismatch(array $data, array $attempt) {
     $providerAmount = $data['amount'] ?? null;
-    $providerAmountValue = 'unavailable';
-    if (is_int($providerAmount)) {
-        $providerAmountValue = (string)$providerAmount;
-    } elseif (is_float($providerAmount) && is_finite($providerAmount)) {
-        $encodedAmount = json_encode($providerAmount, JSON_PRESERVE_ZERO_FRACTION);
-        $providerAmountValue = is_string($encodedAmount) ? $encodedAmount : 'unavailable';
-    } elseif (is_string($providerAmount)
-        && strlen($providerAmount) <= 64
-        && preg_match('/\A[0-9]+(?:\.[0-9]+)?\z/', $providerAmount)) {
-        $providerAmountValue = $providerAmount;
-    }
+    $providerAmountValue = chapa_diagnostic_numeric_value($providerAmount);
 
     $parsedAmount = 'unavailable';
+    $parsedProviderAmount = null;
     try {
-        $parsedAmount = (string)chapa_parse_minor_units($providerAmount);
+        $parsedProviderAmount = chapa_parse_minor_units($providerAmount);
+        $parsedAmount = (string)$parsedProviderAmount;
     } catch (ChapaVerificationException $e) {
         $parsedAmount = 'unparseable';
     }
+
+    $serviceFee = $data['service_fee'] ?? null;
+    $serviceFeeValue = chapa_diagnostic_numeric_value($serviceFee);
+    $parsedServiceFee = chapa_diagnostic_nonnegative_minor($serviceFee);
+    $expectedAmount = chapa_diagnostic_nonnegative_minor($attempt['amount_minor'] ?? null);
+    $providerMinusFee = $parsedProviderAmount !== null && $parsedServiceFee !== null
+        ? (string)($parsedProviderAmount - $parsedServiceFee)
+        : 'unavailable';
+    $providerMinusExpected = $parsedProviderAmount !== null && $expectedAmount !== null
+        ? (string)($parsedProviderAmount - $expectedAmount)
+        : 'unavailable';
 
     $currency = $data['currency'] ?? null;
     $safeCurrency = is_string($currency) && preg_match('/\A[A-Z]{3}\z/', $currency)
@@ -97,8 +153,13 @@ function chapa_log_verification_amount_mismatch(array $data, array $attempt) {
     error_log(
         'Chapa verification amount mismatch: provider_amount=' . $providerAmountValue
         . ' provider_amount_type=' . gettype($providerAmount)
-        . ' expected_amount_minor=' . (int)($attempt['amount_minor'] ?? 0)
+        . ' expected_amount_minor=' . ($expectedAmount === null ? 'unavailable' : (string)$expectedAmount)
         . ' parsed_provider_amount_minor=' . $parsedAmount
+        . ' service_fee=' . $serviceFeeValue
+        . ' service_fee_type=' . gettype($serviceFee)
+        . ' parsed_service_fee_minor=' . ($parsedServiceFee === null ? 'unparseable' : (string)$parsedServiceFee)
+        . ' provider_amount_minus_service_fee_minor=' . $providerMinusFee
+        . ' provider_amount_minus_expected_minor=' . $providerMinusExpected
         . ' currency=' . $safeCurrency
         . ' merchant_reference_matches=' . ($merchantReferenceMatches ? 'true' : 'false')
     );
@@ -326,6 +387,9 @@ function chapa_api_request($method, $path, ?array $payload = null, $idempotencyK
             throw new ChapaException('A persisted Chapa idempotency key is required.');
         }
         $headers['Idempotency-Key'] = $idempotencyKey;
+        if ($method === 'POST' && $path === '/v2/payments/hosted') {
+            chapa_log_hosted_initialization_amount($payload);
+        }
     }
 
     $transport = $transport ?? 'chapa_stream_transport';

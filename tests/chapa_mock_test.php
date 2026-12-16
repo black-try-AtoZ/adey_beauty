@@ -230,7 +230,7 @@ assert_chapa_test(chapa_phone_number('invalid') === null, 'Invalid phone data sh
 $merchantReference = 'A0123456789ABCDEF01';
 $idempotencyKey = str_repeat('b', 64);
 $payload = [
-    'amount' => 12345,
+    'amount' => 308250,
     'currency' => 'ETB',
     'merchant_reference' => $merchantReference,
     'customer' => [
@@ -275,7 +275,7 @@ try {
     );
 }
 $transport = static function ($method, $url, $headers, $body) use (&$captured, $methodResponse) {
-    $captured[] = [$method, $url, $headers, $body === null ? null : json_decode($body, true)];
+    $captured[] = [$method, $url, $headers, $body === null ? null : json_decode($body, true), $body];
     if ($method === 'GET') {
         return ['status' => 200, 'body' => json_encode($methodResponse)];
     }
@@ -288,9 +288,28 @@ $transport = static function ($method, $url, $headers, $body) use (&$captured, $
     ];
 };
 $initializationPhases = [];
-$initialized = chapa_initialize_payment($payload, $idempotencyKey, $transport, static function ($phase) use (&$initializationPhases) {
-    $initializationPhases[] = $phase;
-});
+$outboundDiagnosticLog = tempnam(sys_get_temp_dir(), 'chapa_outbound_test_');
+assert_chapa_test(is_string($outboundDiagnosticLog), 'Could not create a temporary outbound diagnostic log.');
+$previousErrorLog = ini_get('error_log');
+ini_set('error_log', $outboundDiagnosticLog);
+try {
+    $initialized = chapa_initialize_payment($payload, $idempotencyKey, $transport, static function ($phase) use (&$initializationPhases) {
+        $initializationPhases[] = $phase;
+    });
+    $outboundDiagnostic = file_get_contents($outboundDiagnosticLog);
+} finally {
+    ini_set('error_log', $previousErrorLog);
+    unlink($outboundDiagnosticLog);
+}
+assert_chapa_test(
+    strpos($outboundDiagnostic, 'Chapa hosted request amount: amount=308250 amount_type=integer currency=ETB') !== false,
+    'The hosted request amount diagnostic did not match the outbound integer amount and currency.'
+);
+assert_chapa_test(
+    strpos($outboundDiagnostic, 'customer@example.com') === false
+        && strpos($outboundDiagnostic, 'Example') === false,
+    'The hosted request diagnostic included customer information.'
+);
 assert_chapa_test(
     $initializationPhases === ['payment_method_validation', 'hosted_checkout_initialization'],
     'Payment initialization did not report the validation and hosted checkout phases.'
@@ -306,12 +325,13 @@ assert_chapa_test($captured[1][2]['Authorization'] === 'Bearer mock_test_private
 assert_chapa_test($captured[1][2]['Content-Type'] === 'application/json', 'Initialization did not send JSON.');
 assert_chapa_test($captured[1][2]['Idempotency-Key'] === $idempotencyKey, 'Initialization did not send the persisted idempotency key.');
 assert_chapa_test(
-    $captured[1][3]['amount'] === 12345
+    $captured[1][3]['amount'] === 308250
         && is_int($captured[1][3]['amount'])
         && $captured[1][3]['currency'] === 'ETB'
+        && strpos($captured[1][4], '{"amount":308250,"currency":"ETB"') === 0
         && $captured[1][3]['merchant_reference'] === $merchantReference
         && $captured[1][3]['customer']['email'] === 'customer@example.com',
-    'Initialization request fields or integer minor-unit amount were incorrect.'
+    'Initialization request fields or exact observed integer minor-unit amount were incorrect.'
 );
 assert_chapa_test(
     $initialized['checkout_url'] === 'https://checkout.chapa.global/CH-REFERENCE-123'
@@ -646,6 +666,7 @@ try {
         strpos($amountDiagnostic, 'provider_amount=1737.00 provider_amount_type=string') !== false
             && strpos($amountDiagnostic, 'expected_amount_minor=173700') !== false
             && strpos($amountDiagnostic, 'parsed_provider_amount_minor=unparseable') !== false
+            && strpos($amountDiagnostic, 'service_fee=unavailable service_fee_type=NULL parsed_service_fee_minor=unparseable') !== false
             && strpos($amountDiagnostic, 'currency=ETB merchant_reference_matches=true') !== false,
         'The amount mismatch diagnostic omitted the requested sanitized fields.'
     );
@@ -655,6 +676,59 @@ try {
             'The amount mismatch diagnostic included sensitive verification response data.'
         );
     }
+
+    file_put_contents($amountDiagnosticLog, '');
+    $feeAttempt = $attempt;
+    $feeAttempt['total_price'] = '3082.50';
+    $feeAttempt['amount_minor'] = 308250;
+    $feeInclusiveVerification = make_verification($merchantReference);
+    $feeInclusiveVerification['data']['amount'] = 315956;
+    $feeInclusiveVerification['data']['service_fee'] = 7706;
+    $feeInclusiveVerification['data']['customer'] = [
+        'first_name' => 'DO_NOT_LOG_FEE_CUSTOMER',
+        'email' => 'do-not-log-fee@example.test',
+        'phone_number' => 'DO_NOT_LOG_FEE_PHONE'
+    ];
+    $feeInclusiveVerification['data']['chapa_reference'] = 'DO_NOT_LOG_FEE_REFERENCE';
+    try {
+        chapa_validate_verification($feeInclusiveVerification, $feeAttempt);
+        throw new RuntimeException('An amount including an unverified service fee was accepted.');
+    } catch (ChapaVerificationException $e) {
+        assert_chapa_test($e->getMessage() === 'amount_mismatch', 'The observed provider amount failed for the wrong reason.');
+    }
+    $feeDiagnostic = file_get_contents($amountDiagnosticLog);
+    assert_chapa_test(
+        strpos($feeDiagnostic, 'provider_amount=315956 provider_amount_type=integer') !== false
+            && strpos($feeDiagnostic, 'expected_amount_minor=308250 parsed_provider_amount_minor=315956') !== false
+            && strpos($feeDiagnostic, 'service_fee=7706 service_fee_type=integer parsed_service_fee_minor=7706') !== false
+            && strpos($feeDiagnostic, 'provider_amount_minus_service_fee_minor=308250') !== false
+            && strpos($feeDiagnostic, 'provider_amount_minus_expected_minor=7706') !== false
+            && strpos($feeDiagnostic, 'currency=ETB merchant_reference_matches=true') !== false,
+        'The observed amount/service-fee diagnostic arithmetic was incorrect.'
+    );
+    foreach (['DO_NOT_LOG_FEE_CUSTOMER', 'do-not-log-fee@example.test', 'DO_NOT_LOG_FEE_PHONE', 'DO_NOT_LOG_FEE_REFERENCE'] as $sensitiveValue) {
+        assert_chapa_test(
+            strpos($feeDiagnostic, $sensitiveValue) === false,
+            'The service-fee diagnostic included sensitive verification response data.'
+        );
+    }
+
+    $GLOBALS['mockChapaDatabase'] = new MockChapaDatabase();
+    $feeStateAttempt = make_attempt();
+    $feeStateAttempt['merchant_reference'] = $merchantReference;
+    $feeStateAttempt['amount_minor'] = 308250;
+    $GLOBALS['mockChapaDatabase']->attempts[51] = $feeStateAttempt;
+    $GLOBALS['mockChapaDatabase']->orders[41] = [
+        'user_id' => 7,
+        'payment_status' => 'Pending',
+        'total_price' => '3082.50',
+        'payment_method' => 'Chapa'
+    ];
+    $feeStateSnapshot = $feeStateAttempt + ['total_price' => '3082.50'];
+    $feeApplyResult = chapa_apply_verification($feeStateSnapshot, $feeInclusiveVerification);
+    assert_chapa_test($feeApplyResult['status'] === 'VERIFICATION_MISMATCH', 'The observed amount did not remain a verification mismatch.');
+    assert_chapa_test(db()->attempts[51]['status'] === 'VERIFICATION_MISMATCH', 'The mismatched attempt state was not preserved.');
+    assert_chapa_test(db()->orders[41]['payment_status'] === 'Pending', 'The service-fee mismatch marked the mock order Paid.');
 } finally {
     ini_set('error_log', $previousErrorLog);
     unlink($amountDiagnosticLog);
