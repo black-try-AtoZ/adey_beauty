@@ -681,36 +681,112 @@ try {
     $feeAttempt = $attempt;
     $feeAttempt['total_price'] = '3082.50';
     $feeAttempt['amount_minor'] = 308250;
+    $exactAmountVerification = make_verification($merchantReference);
+    $exactAmountVerification['data']['amount'] = 308250;
+    assert_chapa_test(
+        chapa_validate_verification($exactAmountVerification, $feeAttempt)['status'] === 'SUCCESS',
+        'An exact merchant/provider amount match without a fee was rejected.'
+    );
+    $exactAmountWithFee = $exactAmountVerification;
+    $exactAmountWithFee['data']['service_fee'] = 7706;
+    assert_chapa_test(
+        chapa_validate_verification($exactAmountWithFee, $feeAttempt)['service_fee_minor'] === 7706,
+        'An exact merchant/provider amount match with a reported fee was rejected.'
+    );
+
+    $observedAmountCases = [
+        ['amount' => 183936, 'fee' => 4486, 'expected' => 179450, 'total' => '1794.50'],
+        ['amount' => 315956, 'fee' => 7706, 'expected' => 308250, 'total' => '3082.50']
+    ];
+    foreach ($observedAmountCases as $case) {
+        $observedAttempt = $feeAttempt;
+        $observedAttempt['amount_minor'] = $case['expected'];
+        $observedAttempt['total_price'] = $case['total'];
+        $observedVerification = make_verification($merchantReference);
+        $observedVerification['data']['amount'] = $case['amount'];
+        $observedVerification['data']['service_fee'] = (string)$case['fee'];
+        $observedNormalized = chapa_validate_verification($observedVerification, $observedAttempt);
+        assert_chapa_test(
+            $observedNormalized['merchant_subtotal_minor'] === $case['expected']
+                && $observedNormalized['provider_amount_minor'] === $case['amount']
+                && $observedNormalized['service_fee_minor'] === $case['fee'],
+            'An observed Chapa amount/service-fee pair did not reconcile exactly.'
+        );
+    }
+
     $feeInclusiveVerification = make_verification($merchantReference);
     $feeInclusiveVerification['data']['amount'] = 315956;
     $feeInclusiveVerification['data']['service_fee'] = 7706;
-    $feeInclusiveVerification['data']['customer'] = [
+    foreach ([
+        ['service_fee' => 7705],
+        ['service_fee' => null],
+        ['service_fee' => -1],
+        ['service_fee' => '-1'],
+        ['service_fee' => '7706.0'],
+        ['service_fee' => 7706.0],
+        ['service_fee' => '7,706'],
+        ['service_fee' => 'invalid'],
+        ['service_fee' => 315957]
+    ] as $invalidFeeCase) {
+        $invalidFeeVerification = $feeInclusiveVerification;
+        if ($invalidFeeCase['service_fee'] === null) {
+            unset($invalidFeeVerification['data']['service_fee']);
+        } else {
+            $invalidFeeVerification['data']['service_fee'] = $invalidFeeCase['service_fee'];
+        }
+        try {
+            chapa_validate_verification($invalidFeeVerification, $feeAttempt);
+            throw new RuntimeException('An invalid or non-reconciling service fee was accepted.');
+        } catch (ChapaVerificationException $e) {
+            assert_chapa_test($e->getMessage() === 'amount_mismatch', 'An invalid service fee failed for the wrong reason.');
+        }
+    }
+
+    file_put_contents($amountDiagnosticLog, '');
+    $feeMismatchVerification = $feeInclusiveVerification;
+    $feeMismatchVerification['data']['service_fee'] = 7705;
+    $feeMismatchVerification['data']['customer'] = [
         'first_name' => 'DO_NOT_LOG_FEE_CUSTOMER',
         'email' => 'do-not-log-fee@example.test',
         'phone_number' => 'DO_NOT_LOG_FEE_PHONE'
     ];
-    $feeInclusiveVerification['data']['chapa_reference'] = 'DO_NOT_LOG_FEE_REFERENCE';
+    $feeMismatchVerification['data']['chapa_reference'] = 'DO_NOT_LOG_FEE_REFERENCE';
     try {
-        chapa_validate_verification($feeInclusiveVerification, $feeAttempt);
-        throw new RuntimeException('An amount including an unverified service fee was accepted.');
+        chapa_validate_verification($feeMismatchVerification, $feeAttempt);
+        throw new RuntimeException('An incorrect service fee was accepted.');
     } catch (ChapaVerificationException $e) {
-        assert_chapa_test($e->getMessage() === 'amount_mismatch', 'The observed provider amount failed for the wrong reason.');
+        assert_chapa_test($e->getMessage() === 'amount_mismatch', 'The incorrect service fee failed for the wrong reason.');
     }
     $feeDiagnostic = file_get_contents($amountDiagnosticLog);
     assert_chapa_test(
         strpos($feeDiagnostic, 'provider_amount=315956 provider_amount_type=integer') !== false
             && strpos($feeDiagnostic, 'expected_amount_minor=308250 parsed_provider_amount_minor=315956') !== false
-            && strpos($feeDiagnostic, 'service_fee=7706 service_fee_type=integer parsed_service_fee_minor=7706') !== false
-            && strpos($feeDiagnostic, 'provider_amount_minus_service_fee_minor=308250') !== false
-            && strpos($feeDiagnostic, 'provider_amount_minus_expected_minor=7706') !== false
+            && strpos($feeDiagnostic, 'service_fee=7705 service_fee_type=integer parsed_service_fee_minor=7705') !== false
+            && strpos($feeDiagnostic, 'provider_amount_minus_service_fee_minor=308251') !== false
             && strpos($feeDiagnostic, 'currency=ETB merchant_reference_matches=true') !== false,
-        'The observed amount/service-fee diagnostic arithmetic was incorrect.'
+        'The incorrect amount/service-fee diagnostic arithmetic was incorrect.'
     );
     foreach (['DO_NOT_LOG_FEE_CUSTOMER', 'do-not-log-fee@example.test', 'DO_NOT_LOG_FEE_PHONE', 'DO_NOT_LOG_FEE_REFERENCE'] as $sensitiveValue) {
         assert_chapa_test(
             strpos($feeDiagnostic, $sensitiveValue) === false,
             'The service-fee diagnostic included sensitive verification response data.'
         );
+    }
+
+    foreach ([
+        ['field' => 'merchant_reference', 'value' => 'AOTHER', 'error' => 'merchant_reference_mismatch'],
+        ['field' => 'chapa_reference', 'value' => 'CH-OTHER', 'error' => 'payment_reference_mismatch'],
+        ['field' => 'mode', 'value' => 'live', 'error' => 'mode_mismatch'],
+        ['field' => 'currency', 'value' => 'USD', 'error' => 'currency_mismatch']
+    ] as $case) {
+        $mismatchedVerification = $feeInclusiveVerification;
+        $mismatchedVerification['data'][$case['field']] = $case['value'];
+        try {
+            chapa_validate_verification($mismatchedVerification, $feeAttempt);
+            throw new RuntimeException('A reconciled payment with an invalid ' . $case['field'] . ' was accepted.');
+        } catch (ChapaVerificationException $e) {
+            assert_chapa_test($e->getMessage() === $case['error'], 'Reconciled payment failed the wrong ' . $case['field'] . ' check.');
+        }
     }
 
     $GLOBALS['mockChapaDatabase'] = new MockChapaDatabase();
@@ -725,10 +801,118 @@ try {
         'payment_method' => 'Chapa'
     ];
     $feeStateSnapshot = $feeStateAttempt + ['total_price' => '3082.50'];
-    $feeApplyResult = chapa_apply_verification($feeStateSnapshot, $feeInclusiveVerification);
-    assert_chapa_test($feeApplyResult['status'] === 'VERIFICATION_MISMATCH', 'The observed amount did not remain a verification mismatch.');
-    assert_chapa_test(db()->attempts[51]['status'] === 'VERIFICATION_MISMATCH', 'The mismatched attempt state was not preserved.');
-    assert_chapa_test(db()->orders[41]['payment_status'] === 'Pending', 'The service-fee mismatch marked the mock order Paid.');
+    $feeRawVerificationResponse = chapa_verify_payment(
+        'CH-REFERENCE-123',
+        static function ($method, $url, $headers, $body) use ($feeInclusiveVerification) {
+            return ['status' => 200, 'body' => json_encode($feeInclusiveVerification)];
+        }
+    );
+    assert_chapa_test(
+        $feeRawVerificationResponse['data']['amount'] === 315956
+            && $feeRawVerificationResponse['data']['service_fee'] === 7706,
+        'The mocked provider response did not preserve the raw fee-inclusive verification payload.'
+    );
+    $feeApplyResult = chapa_apply_verification($feeStateSnapshot, $feeRawVerificationResponse);
+    assert_chapa_test($feeApplyResult['status'] === 'SUCCESS', 'The observed fee-inclusive payment was not applied.');
+    assert_chapa_test(db()->orders[41]['payment_status'] === 'Paid', 'The reconciled payment did not mark the mock order Paid.');
+    assert_chapa_test(
+        db()->audits[0]['metadata']['merchant_subtotal_minor'] === 308250
+            && db()->audits[0]['metadata']['provider_amount_minor'] === 315956
+            && db()->audits[0]['metadata']['service_fee_minor'] === 7706,
+        'The payment audit did not distinguish merchant subtotal, provider amount, and service fee.'
+    );
+
+    $webhookFeeAttempt = $feeStateAttempt;
+    $webhookFeeAttempt['id'] = 52;
+    $webhookFeeAttempt['status'] = 'PENDING';
+    $GLOBALS['mockChapaDatabase'] = new MockChapaDatabase();
+    $GLOBALS['mockChapaDatabase']->attempts[52] = $webhookFeeAttempt;
+    $GLOBALS['mockChapaDatabase']->orders[41] = [
+        'user_id' => 7,
+        'payment_status' => 'Pending',
+        'total_price' => '3082.50',
+        'payment_method' => 'Chapa'
+    ];
+    $webhookFeeRawResponse = chapa_verify_payment(
+        'CH-REFERENCE-123',
+        static function ($method, $url, $headers, $body) use ($feeInclusiveVerification) {
+            return ['status' => 200, 'body' => json_encode($feeInclusiveVerification)];
+        }
+    );
+    $webhookFeeHash = hash('sha256', 'fee-inclusive webhook payment success');
+    $webhookFeeResult = chapa_apply_verification(
+        $webhookFeeAttempt + ['total_price' => '3082.50'],
+        $webhookFeeRawResponse,
+        ['body_hash' => $webhookFeeHash, 'event_type' => 'payment.success']
+    );
+    assert_chapa_test(
+        $webhookFeeResult['status'] === 'SUCCESS'
+            && db()->orders[41]['payment_status'] === 'Paid'
+            && db()->audits[0]['metadata']['merchant_subtotal_minor'] === 308250
+            && db()->audits[0]['metadata']['provider_amount_minor'] === 315956
+            && db()->audits[0]['metadata']['service_fee_minor'] === 7706,
+        'The webhook verification path did not apply and audit the raw fee-inclusive response.'
+    );
+    assert_chapa_test(chapa_webhook_event_processed($webhookFeeHash), 'The fee-inclusive webhook event was not recorded.');
+
+    $GLOBALS['mockChapaDatabase'] = new MockChapaDatabase();
+    $failedFeeAttempt = $feeStateAttempt;
+    $failedFeeAttempt['status'] = 'PENDING';
+    $GLOBALS['mockChapaDatabase']->attempts[51] = $failedFeeAttempt;
+    $GLOBALS['mockChapaDatabase']->orders[41] = [
+        'user_id' => 7,
+        'payment_status' => 'Pending',
+        'total_price' => '3082.50',
+        'payment_method' => 'Chapa'
+    ];
+    $invalidFeeProviderResponse = $feeInclusiveVerification;
+    $invalidFeeProviderResponse['data']['service_fee'] = 7705;
+    $failedRawVerificationResponse = chapa_verify_payment(
+        'CH-REFERENCE-123',
+        static function ($method, $url, $headers, $body) use ($invalidFeeProviderResponse) {
+            return ['status' => 200, 'body' => json_encode($invalidFeeProviderResponse)];
+        }
+    );
+    $failedFeeResult = chapa_apply_verification(
+        $failedFeeAttempt + ['total_price' => '3082.50'],
+        $failedRawVerificationResponse
+    );
+    assert_chapa_test(
+        $failedFeeResult['status'] === 'VERIFICATION_MISMATCH'
+            && db()->attempts[51]['status'] === 'VERIFICATION_MISMATCH'
+            && db()->orders[41]['payment_status'] === 'Pending',
+        'A fee-inclusive response that failed server verification did not remain unpaid.'
+    );
+    assert_chapa_test(
+        db()->audits[0]['metadata']['merchant_subtotal_minor'] === 308250
+            && db()->audits[0]['metadata']['provider_amount_minor'] === 315956
+            && db()->audits[0]['metadata']['service_fee_minor'] === 7705,
+        'The failed fee-inclusive response audit did not preserve the raw provider values.'
+    );
+
+    foreach (['FAILED', 'PENDING'] as $nonSuccessStatus) {
+        $GLOBALS['mockChapaDatabase'] = new MockChapaDatabase();
+        $nonSuccessAttempt = make_attempt();
+        $nonSuccessAttempt['merchant_reference'] = $merchantReference;
+        $nonSuccessAttempt['amount_minor'] = 308250;
+        $GLOBALS['mockChapaDatabase']->attempts[51] = $nonSuccessAttempt;
+        $GLOBALS['mockChapaDatabase']->orders[41] = [
+            'user_id' => 7,
+            'payment_status' => 'Pending',
+            'total_price' => '3082.50',
+            'payment_method' => 'Chapa'
+        ];
+        $nonSuccessVerification = $feeInclusiveVerification;
+        $nonSuccessVerification['data']['status'] = $nonSuccessStatus;
+        chapa_apply_verification(
+            $nonSuccessAttempt + ['total_price' => '3082.50'],
+            $nonSuccessVerification
+        );
+        assert_chapa_test(
+            db()->orders[41]['payment_status'] !== 'Paid',
+            'A non-SUCCESS Chapa status marked an order Paid.'
+        );
+    }
 } finally {
     ini_set('error_log', $previousErrorLog);
     unlink($amountDiagnosticLog);

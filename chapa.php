@@ -47,8 +47,10 @@ function chapa_amount_minor($amount) {
     return $minor;
 }
 
-function chapa_parse_minor_units($amount) {
+function chapa_parse_minor_units($amount, $minimum = 100) {
     if ((!is_string($amount) && !is_int($amount))
+        || !is_int($minimum)
+        || $minimum < 0
         || !preg_match('/\A[0-9]+\z/', (string)$amount)) {
         throw new ChapaVerificationException('amount_mismatch');
     }
@@ -59,10 +61,33 @@ function chapa_parse_minor_units($amount) {
         throw new ChapaVerificationException('amount_mismatch');
     }
     $minor = (int)$digits;
-    if ($minor < 100) {
+    if ($minor < $minimum) {
         throw new ChapaVerificationException('amount_mismatch');
     }
     return $minor;
+}
+
+function chapa_verification_amount_audit_metadata(array $rawVerificationResponse, array $attempt) {
+    $data = is_array($rawVerificationResponse['data'] ?? null) ? $rawVerificationResponse['data'] : [];
+    $providerAmount = null;
+    $serviceFee = null;
+    try {
+        $providerAmount = chapa_parse_minor_units($data['amount'] ?? null);
+    } catch (ChapaVerificationException $e) {
+        $providerAmount = null;
+    }
+    if (array_key_exists('service_fee', $data)) {
+        try {
+            $serviceFee = chapa_parse_minor_units($data['service_fee'], 0);
+        } catch (ChapaVerificationException $e) {
+            $serviceFee = null;
+        }
+    }
+    return [
+        'merchant_subtotal_minor' => chapa_diagnostic_nonnegative_minor($attempt['amount_minor'] ?? null),
+        'provider_amount_minor' => $providerAmount,
+        'service_fee_minor' => $serviceFee
+    ];
 }
 
 function chapa_diagnostic_numeric_value($value) {
@@ -133,7 +158,11 @@ function chapa_log_verification_amount_mismatch(array $data, array $attempt) {
 
     $serviceFee = $data['service_fee'] ?? null;
     $serviceFeeValue = chapa_diagnostic_numeric_value($serviceFee);
-    $parsedServiceFee = chapa_diagnostic_nonnegative_minor($serviceFee);
+    $parsedServiceFee = null;
+    try {
+        $parsedServiceFee = chapa_parse_minor_units($serviceFee, 0);
+    } catch (ChapaVerificationException $e) {
+    }
     $expectedAmount = chapa_diagnostic_nonnegative_minor($attempt['amount_minor'] ?? null);
     $providerMinusFee = $parsedProviderAmount !== null && $parsedServiceFee !== null
         ? (string)($parsedProviderAmount - $parsedServiceFee)
@@ -636,12 +665,24 @@ function chapa_validate_verification(array $response, array $attempt) {
     try {
         $expectedAmount = chapa_amount_minor((string)($attempt['total_price'] ?? ''));
         $verifiedAmount = chapa_parse_minor_units($data['amount'] ?? null);
+        $serviceFee = null;
+        if (array_key_exists('service_fee', $data)) {
+            $serviceFee = chapa_parse_minor_units($data['service_fee'], 0);
+            if ($serviceFee > $verifiedAmount) {
+                throw new ChapaVerificationException('amount_mismatch');
+            }
+        }
     } catch (ChapaException $e) {
         chapa_log_verification_amount_mismatch($data, $attempt);
         throw new ChapaVerificationException('amount_mismatch');
     }
-    if ($expectedAmount !== (int)$attempt['amount_minor']
-        || $verifiedAmount !== (int)$attempt['amount_minor']) {
+    $merchantAmount = (int)$attempt['amount_minor'];
+    $amountMatches = $verifiedAmount === $merchantAmount
+        || ($verifiedAmount > $merchantAmount
+            && $serviceFee !== null
+            && $serviceFee > 0
+            && $verifiedAmount - $serviceFee === $merchantAmount);
+    if ($expectedAmount !== $merchantAmount || !$amountMatches) {
         chapa_log_verification_amount_mismatch($data, $attempt);
         throw new ChapaVerificationException('amount_mismatch');
     }
@@ -665,7 +706,10 @@ function chapa_validate_verification(array $response, array $attempt) {
     }
     return [
         'status' => $providerStatus,
-        'chapa_reference' => $providerReference
+        'chapa_reference' => $providerReference,
+        'merchant_subtotal_minor' => $merchantAmount,
+        'provider_amount_minor' => $verifiedAmount,
+        'service_fee_minor' => $serviceFee
     ];
 }
 
@@ -1084,7 +1128,7 @@ function chapa_webhook_event_processed($bodyHash) {
     return $stmt->fetchColumn() !== false;
 }
 
-function chapa_apply_verification(array $attemptSnapshot, array $verification, $webhook = null) {
+function chapa_apply_verification(array $attemptSnapshot, array $rawVerificationResponse, $webhook = null) {
     try {
         db()->beginTransaction();
         $orderLock = db()->prepare(
@@ -1110,7 +1154,7 @@ function chapa_apply_verification(array $attemptSnapshot, array $verification, $
         $normalized = null;
         $verificationError = null;
         try {
-            $normalized = chapa_validate_verification($verification, $attempt);
+            $normalized = chapa_validate_verification($rawVerificationResponse, $attempt);
         } catch (ChapaVerificationException $e) {
             $verificationError = $e->getMessage();
             $normalized = [
@@ -1118,6 +1162,7 @@ function chapa_apply_verification(array $attemptSnapshot, array $verification, $
                 'chapa_reference' => $attempt['chapa_reference'] ?? null
             ];
         }
+        $amountAuditMetadata = chapa_verification_amount_audit_metadata($rawVerificationResponse, $attempt);
         if (is_array($webhook)) {
             $inserted = chapa_record_webhook_event(
                 $webhook['body_hash'],
@@ -1215,6 +1260,9 @@ function chapa_apply_verification(array $attemptSnapshot, array $verification, $
                     'attempt_status' => $newAttemptStatus,
                     'reported_status' => $normalized['status'],
                     'amount_minor' => (int)$attempt['amount_minor'],
+                    'merchant_subtotal_minor' => $amountAuditMetadata['merchant_subtotal_minor'],
+                    'provider_amount_minor' => $amountAuditMetadata['provider_amount_minor'],
+                    'service_fee_minor' => $amountAuditMetadata['service_fee_minor'],
                     'currency' => $attempt['currency'],
                     'mode' => $attempt['mode']
                 ]

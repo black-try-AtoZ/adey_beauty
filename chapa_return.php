@@ -25,8 +25,8 @@ if ($attempt['payment_method'] !== 'Chapa') {
 
 try {
     $reference = $attempt['chapa_reference'] ?: $attempt['merchant_reference'];
-    $verification = chapa_verify_payment($reference);
-    $result = chapa_apply_verification($attempt, $verification);
+    $rawVerificationResponse = chapa_verify_payment($reference);
+    $result = chapa_apply_verification($attempt, $rawVerificationResponse);
     switch ($result['status']) {
         case 'SUCCESS':
             flash('Payment confirmed for order #' . (int)$attempt['order_id'] . '.', 'success');

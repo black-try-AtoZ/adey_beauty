@@ -105,8 +105,8 @@ try {
 
 $verifyReference = $attempt['chapa_reference'] ?: $attempt['merchant_reference'];
 try {
-    $verification = chapa_verify_payment($verifyReference);
-    $result = chapa_apply_verification($attempt, $verification, [
+    $rawVerificationResponse = chapa_verify_payment($verifyReference);
+    $result = chapa_apply_verification($attempt, $rawVerificationResponse, [
         'body_hash' => $bodyHash,
         'event_type' => $eventType
     ]);
