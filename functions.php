@@ -222,14 +222,13 @@ function login_rate_limit_failure(array $buckets) {
     // Bound table growth from arbitrary email/IP combinations.
     db()->exec('DELETE FROM auth_login_attempts WHERE window_started_at < DATE_SUB(UTC_TIMESTAMP(), INTERVAL 1 DAY)');
     $stmt = db()->prepare(
-        'INSERT INTO auth_login_attempts (bucket_key, attempt_count, window_started_at, blocked_until)\n' .
-        'VALUES (?, 1, UTC_TIMESTAMP(), NULL)\n' .
-        'ON DUPLICATE KEY UPDATE\n' .
-        'attempt_count = IF(window_started_at < DATE_SUB(UTC_TIMESTAMP(), INTERVAL 15 MINUTE), 1, attempt_count + 1),\n' .
-        'blocked_until = IF(\n' .
-        '  IF(window_started_at < DATE_SUB(UTC_TIMESTAMP(), INTERVAL 15 MINUTE), 1, attempt_count + 1) >= ?,\n' .
-        '  DATE_ADD(UTC_TIMESTAMP(), INTERVAL 15 MINUTE), NULL\n' .
-        '),\n' .
+        'INSERT INTO auth_login_attempts (bucket_key, attempt_count, window_started_at, blocked_until) ' .
+        'VALUES (?, 1, UTC_TIMESTAMP(), NULL) ' .
+        'ON DUPLICATE KEY UPDATE ' .
+        'attempt_count = IF(window_started_at < DATE_SUB(UTC_TIMESTAMP(), INTERVAL 15 MINUTE), 1, attempt_count + 1), ' .
+        'blocked_until = IF(' .
+        'IF(window_started_at < DATE_SUB(UTC_TIMESTAMP(), INTERVAL 15 MINUTE), 1, attempt_count + 1) >= ?, ' .
+        'DATE_ADD(UTC_TIMESTAMP(), INTERVAL 15 MINUTE), NULL), ' .
         'window_started_at = IF(window_started_at < DATE_SUB(UTC_TIMESTAMP(), INTERVAL 15 MINUTE), UTC_TIMESTAMP(), window_started_at)'
     );
     foreach ($buckets as $bucket) $stmt->execute([$bucket['key'], $bucket['limit']]);

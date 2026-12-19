@@ -3,7 +3,7 @@ require_once 'functions.php';
 require_once __DIR__ . '/chapa.php';
 require_login();
 
-$orderId = filter_var($_GET['order'] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 0]]);
+$orderId = isset($_GET['order']) ? filter_var($_GET['order'], FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]) : 0;
 if ($orderId === false) { http_response_code(400); exit('Invalid order reference.'); }
 
 if ($orderId > 0) {
