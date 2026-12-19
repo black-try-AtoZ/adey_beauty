@@ -4,3 +4,7 @@
 .env.*
 *.log
 .DS_Store
+
+# Exclude compressed database exports and backups
+*.zst
+SHA256SUMS

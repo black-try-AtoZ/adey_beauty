@@ -103,10 +103,10 @@ try {
     chapa_webhook_response(400, 'Webhook payment details do not match this attempt.');
 }
 
-$verifyReference = $attempt['chapa_reference'] ?: $attempt['merchant_reference'];
+$verifyReference = $attempt['merchant_reference'];
 try {
-    $rawVerificationResponse = chapa_verify_payment($verifyReference);
-    $result = chapa_apply_verification($attempt, $rawVerificationResponse, [
+    $verification = chapa_verify_payment($verifyReference);
+    $result = chapa_apply_verification($attempt, $verification, [
         'body_hash' => $bodyHash,
         'event_type' => $eventType
     ]);

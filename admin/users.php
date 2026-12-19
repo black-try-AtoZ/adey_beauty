@@ -1,3 +1,3 @@
-<?php require_once __DIR__.'/../functions.php';require_admin();$pageTitle='Customers';require '_header.php';$users=db()->query('SELECT id,name,email,created_at FROM users WHERE is_admin=0 ORDER BY created_at DESC')->fetchAll();?>
+<?php require_once __DIR__.'/../functions.php';require_admin();$pageTitle='Customers';require '_header.php';$users=db()->query("SELECT id,name,email,created_at FROM users WHERE role='customer' ORDER BY created_at DESC,id DESC")->fetchAll();?>
 <h1 class="section-title">Registered customers</h1><div class="table-wrap"><table><thead><tr><th>ID</th><th>Name</th><th>Email</th><th>Joined</th></tr></thead><tbody><?php foreach($users as $u): ?><tr><td><?=$u['id']?></td><td><?=e($u['name'])?></td><td><?=e($u['email'])?></td><td><?=e(date('d M Y',strtotime($u['created_at'])))?></td></tr><?php endforeach; ?></tbody></table></div>
 <?php require __DIR__.'/../includes/footer.php'; ?>

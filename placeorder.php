@@ -1,12 +1,16 @@
 <?php
 require_once 'functions.php';
-require_login();
+require_customer();
 $items = cart_items();
 if (!$items) redirect('cart.php');
-if (empty($_SESSION['shipping']['address'])) redirect('shipping.php');
-if (empty($_SESSION['payment_method'])) redirect('payment.php');
-
-$ship = $_SESSION['shipping'];
+$ship = $_SESSION['shipping'] ?? null;
+if (!is_array($ship)
+    || validate_text_input($ship['address'] ?? null, 'Delivery address', 8, 255) !== null
+    || !is_string($ship['phone'] ?? null)
+    || !preg_match('/^(?:\+251|251|0)(?:9|7)[0-9]{8}$/', preg_replace('/[\s()-]+/', '', $ship['phone'] ?? ''))
+    || !in_array($ship['delivery_zone'] ?? '', ['addis_core','addis_outskirts','regional'], true)) redirect('shipping.php');
+if (!is_string($_SESSION['payment_method'] ?? null)
+    || !in_array($_SESSION['payment_method'], ['Telebirr','CBE Birr','Cash on Delivery','Chapa'], true)) redirect('payment.php');
 $totals = order_totals($items, $ship['delivery_zone']);
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
@@ -57,12 +61,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
 
         $paymentStatus = $manual ? 'Awaiting Payment' : 'Pending';
+        $publicOrderNumber = allocate_order_number();
         $order = db()->prepare(
             'INSERT INTO orders
-             (user_id,address,phone,delivery_zone,payment_method,payment_status,items_price,tax_price,shipping_price,total_price)
-             VALUES(?,?,?,?,?,?,?,?,?,?)'
+             (order_number,user_id,address,phone,delivery_zone,payment_method,payment_status,items_price,tax_price,shipping_price,total_price)
+             VALUES(?,?,?,?,?,?,?,?,?,?,?)'
         );
         $order->execute([
+            $publicOrderNumber,
             current_user()['id'],
             $ship['address'],
             $ship['phone'],
@@ -100,6 +106,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             );
         }
 
+        $clearCart = db()->prepare('DELETE FROM customer_cart_items WHERE user_id=?');
+        $clearCart->execute([current_user()['id']]);
         db()->commit();
         unset($_SESSION['cart'], $_SESSION['shipping'], $_SESSION['payment_method']);
         if ($manual) redirect('payment.php?order=' . $orderId);

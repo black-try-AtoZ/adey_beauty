@@ -1,7 +1,7 @@
 <?php
 require_once __DIR__ . '/functions.php';
 require_once __DIR__ . '/chapa.php';
-require_login();
+require_customer();
 
 $orderId = filter_var($_GET['order'] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
 if ($orderId === false) {
@@ -50,7 +50,7 @@ require __DIR__ . '/includes/header.php';
     <h1>Pay with Chapa</h1>
     <?php if ($error !== ''): ?><div class="alert alert-error"><?=e($error)?></div><?php endif; ?>
     <section class="panel">
-        <p>Order #<?=(int)$orderId?> — <?=money($order['total_price'])?></p>
+        <p>Order <?=e(order_number_label($order))?> — <?=money($order['total_price'])?></p>
         <?php if ($latestAttempt && in_array($latestAttempt['status'], ['PENDING', 'AUTH_NEEDED', 'INITIALIZING'], true)): ?>
             <p class="alert alert-info">Payment is pending. Continue to the hosted checkout or return here after completing payment. Your order is not marked Paid until Chapa confirms it.</p>
         <?php elseif ($latestAttempt && $latestAttempt['status'] === 'VERIFICATION_MISMATCH'): ?>

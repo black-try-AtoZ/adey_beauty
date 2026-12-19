@@ -47,10 +47,8 @@ function chapa_amount_minor($amount) {
     return $minor;
 }
 
-function chapa_parse_minor_units($amount, $minimum = 100) {
+function chapa_parse_minor_units($amount) {
     if ((!is_string($amount) && !is_int($amount))
-        || !is_int($minimum)
-        || $minimum < 0
         || !preg_match('/\A[0-9]+\z/', (string)$amount)) {
         throw new ChapaVerificationException('amount_mismatch');
     }
@@ -61,115 +59,76 @@ function chapa_parse_minor_units($amount, $minimum = 100) {
         throw new ChapaVerificationException('amount_mismatch');
     }
     $minor = (int)$digits;
-    if ($minor < $minimum) {
+    if ($minor < 100) {
         throw new ChapaVerificationException('amount_mismatch');
     }
     return $minor;
 }
 
-function chapa_verification_amount_audit_metadata(array $rawVerificationResponse, array $attempt) {
-    $data = is_array($rawVerificationResponse['data'] ?? null) ? $rawVerificationResponse['data'] : [];
-    $providerAmount = null;
-    $serviceFee = null;
-    try {
-        $providerAmount = chapa_parse_minor_units($data['amount'] ?? null);
-    } catch (ChapaVerificationException $e) {
-        $providerAmount = null;
+/**
+ * Chapa reports merchant amount and service/device fee as separate integer
+ * minor-unit values. Some processor responses expose the customer-debit total
+ * in `amount`; accept that representation only when the separately reported
+ * service_fee exactly explains the difference. Never accept an arbitrary delta.
+ */
+function chapa_parse_nonnegative_minor_units($amount) {
+    if ((!is_string($amount) && !is_int($amount)) || !preg_match('/\A[0-9]+\z/', (string)$amount)) {
+        throw new ChapaVerificationException('amount_mismatch');
     }
-    if (array_key_exists('service_fee', $data)) {
-        try {
-            $serviceFee = chapa_parse_minor_units($data['service_fee'], 0);
-        } catch (ChapaVerificationException $e) {
-            $serviceFee = null;
+    $digits = ltrim((string)$amount, '0');
+    $digits = $digits === '' ? '0' : $digits;
+    if (strlen($digits) > strlen((string)PHP_INT_MAX)
+        || (strlen($digits) === strlen((string)PHP_INT_MAX) && strcmp($digits, (string)PHP_INT_MAX) > 0)) {
+        throw new ChapaVerificationException('amount_mismatch');
+    }
+    return (int)$digits;
+}
+
+function chapa_verified_amount_details(array $data, array $attempt) {
+    $expected = (int)($attempt['amount_minor'] ?? 0);
+    if ($expected < 100) {
+        throw new ChapaVerificationException('amount_mismatch');
+    }
+    $providerAmount = chapa_parse_minor_units($data['amount'] ?? null);
+    $serviceFee = 0;
+    if (array_key_exists('service_fee', $data) && $data['service_fee'] !== null && $data['service_fee'] !== '') {
+        $serviceFee = chapa_parse_nonnegative_minor_units($data['service_fee']);
+        if ($serviceFee < 0 || $serviceFee > PHP_INT_MAX - $expected) {
+            throw new ChapaVerificationException('amount_mismatch');
         }
     }
+    $merchantAmountMatches = $providerAmount === $expected;
+    $customerDebitAmountMatches = $serviceFee > 0
+        && $providerAmount === ($expected + $serviceFee);
+    if (!$merchantAmountMatches && !$customerDebitAmountMatches) {
+        throw new ChapaVerificationException('amount_mismatch');
+    }
     return [
-        'merchant_subtotal_minor' => chapa_diagnostic_nonnegative_minor($attempt['amount_minor'] ?? null),
         'provider_amount_minor' => $providerAmount,
         'service_fee_minor' => $serviceFee
     ];
 }
 
-function chapa_diagnostic_numeric_value($value) {
-    if (is_int($value)) {
-        return (string)$value;
-    }
-    if (is_float($value) && is_finite($value)) {
-        $encoded = json_encode($value, JSON_PRESERVE_ZERO_FRACTION);
-        return is_string($encoded) ? $encoded : 'unavailable';
-    }
-    if (is_string($value)
-        && strlen($value) <= 64
-        && preg_match('/\A-?[0-9]+(?:\.[0-9]+)?\z/', $value)) {
-        return $value;
-    }
-    return 'unavailable';
-}
-
-function chapa_diagnostic_nonnegative_minor($value) {
-    if (is_int($value)) {
-        return $value >= 0 ? $value : null;
-    }
-    if (is_float($value)) {
-        return is_finite($value)
-            && $value >= 0
-            && floor($value) === $value
-            && $value <= 9007199254740991
-            ? (int)$value
-            : null;
-    }
-    if (!is_string($value) || strlen($value) > 64 || !preg_match('/\A[0-9]+\z/', $value)) {
-        return null;
-    }
-    $digits = ltrim($value, '0');
-    $digits = $digits === '' ? '0' : $digits;
-    if (strlen($digits) > strlen((string)PHP_INT_MAX)
-        || (strlen($digits) === strlen((string)PHP_INT_MAX) && strcmp($digits, (string)PHP_INT_MAX) > 0)) {
-        return null;
-    }
-    return (int)$digits;
-}
-
-function chapa_log_hosted_initialization_amount(array $payload) {
-    $amount = $payload['amount'] ?? null;
-    $currency = $payload['currency'] ?? null;
-    $safeCurrency = is_string($currency) && preg_match('/\A[A-Z]{3}\z/', $currency)
-        ? $currency
-        : 'unavailable';
-    error_log(
-        'Chapa hosted request amount: amount=' . chapa_diagnostic_numeric_value($amount)
-        . ' amount_type=' . gettype($amount)
-        . ' currency=' . $safeCurrency
-    );
-}
-
 function chapa_log_verification_amount_mismatch(array $data, array $attempt) {
     $providerAmount = $data['amount'] ?? null;
-    $providerAmountValue = chapa_diagnostic_numeric_value($providerAmount);
+    $providerAmountValue = 'unavailable';
+    if (is_int($providerAmount)) {
+        $providerAmountValue = (string)$providerAmount;
+    } elseif (is_float($providerAmount) && is_finite($providerAmount)) {
+        $encodedAmount = json_encode($providerAmount, JSON_PRESERVE_ZERO_FRACTION);
+        $providerAmountValue = is_string($encodedAmount) ? $encodedAmount : 'unavailable';
+    } elseif (is_string($providerAmount)
+        && strlen($providerAmount) <= 64
+        && preg_match('/\A[0-9]+(?:\.[0-9]+)?\z/', $providerAmount)) {
+        $providerAmountValue = $providerAmount;
+    }
 
     $parsedAmount = 'unavailable';
-    $parsedProviderAmount = null;
     try {
-        $parsedProviderAmount = chapa_parse_minor_units($providerAmount);
-        $parsedAmount = (string)$parsedProviderAmount;
+        $parsedAmount = (string)chapa_parse_minor_units($providerAmount);
     } catch (ChapaVerificationException $e) {
         $parsedAmount = 'unparseable';
     }
-
-    $serviceFee = $data['service_fee'] ?? null;
-    $serviceFeeValue = chapa_diagnostic_numeric_value($serviceFee);
-    $parsedServiceFee = null;
-    try {
-        $parsedServiceFee = chapa_parse_minor_units($serviceFee, 0);
-    } catch (ChapaVerificationException $e) {
-    }
-    $expectedAmount = chapa_diagnostic_nonnegative_minor($attempt['amount_minor'] ?? null);
-    $providerMinusFee = $parsedProviderAmount !== null && $parsedServiceFee !== null
-        ? (string)($parsedProviderAmount - $parsedServiceFee)
-        : 'unavailable';
-    $providerMinusExpected = $parsedProviderAmount !== null && $expectedAmount !== null
-        ? (string)($parsedProviderAmount - $expectedAmount)
-        : 'unavailable';
 
     $currency = $data['currency'] ?? null;
     $safeCurrency = is_string($currency) && preg_match('/\A[A-Z]{3}\z/', $currency)
@@ -182,13 +141,8 @@ function chapa_log_verification_amount_mismatch(array $data, array $attempt) {
     error_log(
         'Chapa verification amount mismatch: provider_amount=' . $providerAmountValue
         . ' provider_amount_type=' . gettype($providerAmount)
-        . ' expected_amount_minor=' . ($expectedAmount === null ? 'unavailable' : (string)$expectedAmount)
+        . ' expected_amount_minor=' . (int)($attempt['amount_minor'] ?? 0)
         . ' parsed_provider_amount_minor=' . $parsedAmount
-        . ' service_fee=' . $serviceFeeValue
-        . ' service_fee_type=' . gettype($serviceFee)
-        . ' parsed_service_fee_minor=' . ($parsedServiceFee === null ? 'unparseable' : (string)$parsedServiceFee)
-        . ' provider_amount_minus_service_fee_minor=' . $providerMinusFee
-        . ' provider_amount_minus_expected_minor=' . $providerMinusExpected
         . ' currency=' . $safeCurrency
         . ' merchant_reference_matches=' . ($merchantReferenceMatches ? 'true' : 'false')
     );
@@ -416,9 +370,6 @@ function chapa_api_request($method, $path, ?array $payload = null, $idempotencyK
             throw new ChapaException('A persisted Chapa idempotency key is required.');
         }
         $headers['Idempotency-Key'] = $idempotencyKey;
-        if ($method === 'POST' && $path === '/v2/payments/hosted') {
-            chapa_log_hosted_initialization_amount($payload);
-        }
     }
 
     $transport = $transport ?? 'chapa_stream_transport';
@@ -664,25 +615,12 @@ function chapa_validate_verification(array $response, array $attempt) {
     }
     try {
         $expectedAmount = chapa_amount_minor((string)($attempt['total_price'] ?? ''));
-        $verifiedAmount = chapa_parse_minor_units($data['amount'] ?? null);
-        $serviceFee = null;
-        if (array_key_exists('service_fee', $data)) {
-            $serviceFee = chapa_parse_minor_units($data['service_fee'], 0);
-            if ($serviceFee > $verifiedAmount) {
-                throw new ChapaVerificationException('amount_mismatch');
-            }
-        }
+        $amountDetails = chapa_verified_amount_details($data, $attempt);
     } catch (ChapaException $e) {
         chapa_log_verification_amount_mismatch($data, $attempt);
         throw new ChapaVerificationException('amount_mismatch');
     }
-    $merchantAmount = (int)$attempt['amount_minor'];
-    $amountMatches = $verifiedAmount === $merchantAmount
-        || ($verifiedAmount > $merchantAmount
-            && $serviceFee !== null
-            && $serviceFee > 0
-            && $verifiedAmount - $serviceFee === $merchantAmount);
-    if ($expectedAmount !== $merchantAmount || !$amountMatches) {
+    if ($expectedAmount !== (int)$attempt['amount_minor']) {
         chapa_log_verification_amount_mismatch($data, $attempt);
         throw new ChapaVerificationException('amount_mismatch');
     }
@@ -693,10 +631,19 @@ function chapa_validate_verification(array $response, array $attempt) {
     if (!is_string($providerReference) || $providerReference === '' || strlen($providerReference) > 255) {
         throw new ChapaVerificationException('payment_reference_mismatch');
     }
-    if (is_string($attempt['chapa_reference'] ?? null)
-        && $attempt['chapa_reference'] !== ''
-        && !hash_equals($attempt['chapa_reference'], $providerReference)) {
-        throw new ChapaVerificationException('payment_reference_mismatch');
+    // The server-side verification was requested using this attempt's unique
+    // merchant_reference. Chapa's verified chapa_reference is authoritative;
+    // the checkout URL's final path segment can be a session reference and must
+    // not cause a valid merchant-reference match to be rejected.
+    $processorReference = $data['processor_reference'] ?? null;
+    if ($processorReference !== null
+        && (!is_string($processorReference) || $processorReference === '' || strlen($processorReference) > 255)) {
+        $processorReference = null;
+    }
+    $providerPaymentMethod = $data['payment_method'] ?? null;
+    if ($providerPaymentMethod !== null
+        && (!is_string($providerPaymentMethod) || !preg_match('/\A[a-z0-9_-]{1,64}\z/i', $providerPaymentMethod))) {
+        $providerPaymentMethod = null;
     }
 
     $providerStatus = $data['status'] ?? null;
@@ -707,9 +654,10 @@ function chapa_validate_verification(array $response, array $attempt) {
     return [
         'status' => $providerStatus,
         'chapa_reference' => $providerReference,
-        'merchant_subtotal_minor' => $merchantAmount,
-        'provider_amount_minor' => $verifiedAmount,
-        'service_fee_minor' => $serviceFee
+        'provider_amount_minor' => $amountDetails['provider_amount_minor'],
+        'service_fee_minor' => $amountDetails['service_fee_minor'],
+        'processor_reference' => $processorReference,
+        'payment_method' => $providerPaymentMethod
     ];
 }
 
@@ -772,17 +720,16 @@ function chapa_validate_webhook_payment(array $payload, array $attempt) {
         && !hash_equals((string)$attempt['merchant_reference'], $merchantReference)) {
         throw new ChapaVerificationException('merchant_reference_mismatch');
     }
-    if (is_string($chapaReference)
+    if ((!is_string($merchantReference) || $merchantReference === '')
+        && is_string($chapaReference)
         && $chapaReference !== ''
         && is_string($attempt['chapa_reference'] ?? null)
         && $attempt['chapa_reference'] !== ''
         && !hash_equals($attempt['chapa_reference'], $chapaReference)) {
         throw new ChapaVerificationException('payment_reference_mismatch');
     }
-    if (isset($payload['amount'])
-        && chapa_parse_minor_units($payload['amount']) !== (int)$attempt['amount_minor']) {
-        throw new ChapaVerificationException('amount_mismatch');
-    }
+    // Webhook amount fields are only a notification. The signed webhook is followed
+    // by authoritative server-side verification, which applies the fee-aware check.
     if (isset($payload['currency'])
         && ($payload['currency'] !== 'ETB' || $payload['currency'] !== ($attempt['currency'] ?? null))) {
         throw new ChapaVerificationException('currency_mismatch');
@@ -823,7 +770,7 @@ function chapa_order_payment_state($status) {
 function chapa_attempt_by_id($attemptId) {
     $stmt = db()->prepare(
         'SELECT a.*,o.user_id AS order_user_id,o.payment_method,o.payment_status AS order_payment_status,
-                o.total_price
+                o.total_price,o.order_number
          FROM chapa_payment_attempts a
          JOIN orders o ON o.id=a.order_id
          WHERE a.id=?'
@@ -838,7 +785,7 @@ function chapa_attempt_by_reference($reference, $field = 'merchant_reference') {
     }
     $stmt = db()->prepare(
         'SELECT a.*,o.user_id AS order_user_id,o.payment_method,o.payment_status AS order_payment_status,
-                o.total_price
+                o.total_price,o.order_number
          FROM chapa_payment_attempts a
          JOIN orders o ON o.id=a.order_id
          WHERE a.' . $field . '=?'
@@ -995,7 +942,7 @@ function chapa_start_checkout($orderId, $userId) {
         'callback_url' => $returnBase . '/chapa_webhook.php',
         'return_url' => $returnBase . '/chapa_return.php?ref=' . rawurlencode($attempt['merchant_reference']),
         'meta' => ['order_id' => (string)(int)$orderId],
-        'customization' => ['title' => 'Adey Beauty order #' . (int)$orderId]
+        'customization' => ['title' => 'Adey Beauty order ' . order_number_label($order)]
     ];
     if ($customer) {
         $payload['customer'] = $customer;
@@ -1128,7 +1075,7 @@ function chapa_webhook_event_processed($bodyHash) {
     return $stmt->fetchColumn() !== false;
 }
 
-function chapa_apply_verification(array $attemptSnapshot, array $rawVerificationResponse, $webhook = null) {
+function chapa_apply_verification(array $attemptSnapshot, array $verification, $webhook = null) {
     try {
         db()->beginTransaction();
         $orderLock = db()->prepare(
@@ -1154,7 +1101,7 @@ function chapa_apply_verification(array $attemptSnapshot, array $rawVerification
         $normalized = null;
         $verificationError = null;
         try {
-            $normalized = chapa_validate_verification($rawVerificationResponse, $attempt);
+            $normalized = chapa_validate_verification($verification, $attempt);
         } catch (ChapaVerificationException $e) {
             $verificationError = $e->getMessage();
             $normalized = [
@@ -1162,7 +1109,6 @@ function chapa_apply_verification(array $attemptSnapshot, array $rawVerification
                 'chapa_reference' => $attempt['chapa_reference'] ?? null
             ];
         }
-        $amountAuditMetadata = chapa_verification_amount_audit_metadata($rawVerificationResponse, $attempt);
         if (is_array($webhook)) {
             $inserted = chapa_record_webhook_event(
                 $webhook['body_hash'],
@@ -1178,25 +1124,31 @@ function chapa_apply_verification(array $attemptSnapshot, array $rawVerification
 
         $previousAttemptStatus = $attempt['status'];
         $previousOrderStatus = $lockedOrder['payment_status'];
-        $terminalSuccessPreserved = $previousAttemptStatus === 'SUCCESS'
-            && $normalized['status'] !== 'SUCCESS';
-        $newAttemptStatus = $previousAttemptStatus === 'SUCCESS'
-            ? 'SUCCESS'
+        $terminalApprovalPreserved = in_array($previousAttemptStatus, ['SUCCESS', 'MANUALLY_APPROVED'], true)
+            && $normalized['status'] !== $previousAttemptStatus;
+        $newAttemptStatus = in_array($previousAttemptStatus, ['SUCCESS', 'MANUALLY_APPROVED'], true)
+            ? $previousAttemptStatus
             : $normalized['status'];
         $newOrderStatus = $previousOrderStatus;
         $latest = db()->prepare('SELECT id FROM chapa_payment_attempts WHERE order_id=? ORDER BY id DESC LIMIT 1');
         $latest->execute([(int)$attempt['order_id']]);
         $latestAttemptId = (int)$latest->fetchColumn();
 
-        if ($previousAttemptStatus !== 'SUCCESS') {
+        if (!in_array($previousAttemptStatus, ['SUCCESS', 'MANUALLY_APPROVED'], true)) {
             $updateAttempt = db()->prepare(
                 "UPDATE chapa_payment_attempts
-                 SET status=?,chapa_reference=COALESCE(?,chapa_reference),updated_at=NOW()
+                 SET status=?,chapa_reference=?,
+                     provider_amount_minor=?,service_fee_minor=?,processor_reference=?,
+                     provider_payment_method=?,updated_at=NOW()
                  WHERE id=? AND status<>'SUCCESS'"
             );
             $updateAttempt->execute([
                 $newAttemptStatus,
                 $normalized['chapa_reference'],
+                $normalized['provider_amount_minor'] ?? null,
+                $normalized['service_fee_minor'] ?? 0,
+                $normalized['processor_reference'] ?? null,
+                $normalized['payment_method'] ?? null,
                 (int)$attempt['id']
             ]);
         }
@@ -1207,7 +1159,7 @@ function chapa_apply_verification(array $attemptSnapshot, array $rawVerification
                     "UPDATE orders SET payment_status='Paid',paid_at=NOW(),transaction_reference=?
                      WHERE id=? AND payment_method='Chapa' AND payment_status<>'Paid'"
                 );
-                $paid->execute([$attempt['merchant_reference'], (int)$attempt['order_id']]);
+                $paid->execute([$normalized['chapa_reference'] ?: $attempt['merchant_reference'], (int)$attempt['order_id']]);
                 if ($paid->rowCount() === 1) {
                     $newOrderStatus = 'Paid';
                 }
@@ -1232,9 +1184,9 @@ function chapa_apply_verification(array $attemptSnapshot, array $rawVerification
 
         if ($newAttemptStatus !== $previousAttemptStatus
             || $newOrderStatus !== $previousOrderStatus
-            || $terminalSuccessPreserved) {
-            if ($terminalSuccessPreserved) {
-                $event = 'chapa_terminal_success_preserved';
+            || $terminalApprovalPreserved) {
+            if ($terminalApprovalPreserved) {
+                $event = 'chapa_terminal_approval_preserved';
             } elseif ($newAttemptStatus === 'SUCCESS' && $previousOrderStatus === 'Paid') {
                 $event = 'chapa_additional_success';
             } elseif ($newAttemptStatus === 'SUCCESS') {
@@ -1260,9 +1212,10 @@ function chapa_apply_verification(array $attemptSnapshot, array $rawVerification
                     'attempt_status' => $newAttemptStatus,
                     'reported_status' => $normalized['status'],
                     'amount_minor' => (int)$attempt['amount_minor'],
-                    'merchant_subtotal_minor' => $amountAuditMetadata['merchant_subtotal_minor'],
-                    'provider_amount_minor' => $amountAuditMetadata['provider_amount_minor'],
-                    'service_fee_minor' => $amountAuditMetadata['service_fee_minor'],
+                    'provider_amount_minor' => $normalized['provider_amount_minor'] ?? null,
+                    'service_fee_minor' => $normalized['service_fee_minor'] ?? 0,
+                    'processor_reference' => $normalized['processor_reference'] ?? null,
+                    'provider_payment_method' => $normalized['payment_method'] ?? null,
                     'currency' => $attempt['currency'],
                     'mode' => $attempt['mode']
                 ]

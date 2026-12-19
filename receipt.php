@@ -10,7 +10,7 @@ if ($receiptId === false) {
 
 try {
     $stmt = db()->prepare(
-        'SELECT r.cloudinary_public_id,r.mime_type,r.file_size_bytes,o.user_id
+        'SELECT r.cloudinary_public_id,r.mime_type,r.file_size_bytes,o.id,o.user_id,o.payment_method,o.payment_status
          FROM payment_receipts r
          JOIN orders o ON o.id=r.order_id
          WHERE r.id=?'

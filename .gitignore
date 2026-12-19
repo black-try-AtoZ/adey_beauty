@@ -10,3 +10,6 @@
 
 vendor/
 node_modules/
+
+# Compressed database exports and backup files
+*.zst

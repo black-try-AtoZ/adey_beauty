@@ -6,19 +6,26 @@ $pageTitle='Payment settings';
 $error='';
 if($_SERVER['REQUEST_METHOD']==='POST'){
     verify_csrf();
-    $teleName=trim((string)($_POST['telebirr_account_name']??''));
-    $teleNumber=trim((string)($_POST['telebirr_account_number']??''));
-    $cbeName=trim((string)($_POST['cbe_birr_account_name']??''));
-    $cbeNumber=trim((string)($_POST['cbe_birr_account_number']??''));
-    $teleInstructions=trim((string)($_POST['telebirr_instructions']??''));
-    $cbeInstructions=trim((string)($_POST['cbe_birr_instructions']??''));
+    $rawSettings=[];
+    foreach(['telebirr_account_name','telebirr_account_number','cbe_birr_account_name','cbe_birr_account_number','telebirr_instructions','cbe_birr_instructions'] as $field){
+        $raw=$_POST[$field]??'';
+        if(!is_string($raw)){$error='Payment settings must contain text values.';break;}
+        $rawSettings[$field]=trim($raw);
+    }
+    $teleName=$rawSettings['telebirr_account_name']??'';
+    $teleNumber=$rawSettings['telebirr_account_number']??'';
+    $cbeName=$rawSettings['cbe_birr_account_name']??'';
+    $cbeNumber=$rawSettings['cbe_birr_account_number']??'';
+    $teleInstructions=$rawSettings['telebirr_instructions']??'';
+    $cbeInstructions=$rawSettings['cbe_birr_instructions']??'';
     $teleEnabled=isset($_POST['telebirr_enabled'])?1:0;
     $cbeEnabled=isset($_POST['cbe_birr_enabled'])?1:0;
-    if(strlen($teleName)>190||strlen($teleNumber)>80||strlen($cbeName)>190||strlen($cbeNumber)>80||strlen($teleInstructions)>10000||strlen($cbeInstructions)>10000){
+    if($error==='') { if(strlen($teleName)>190||strlen($teleNumber)>80||strlen($cbeName)>190||strlen($cbeNumber)>80||strlen($teleInstructions)>10000||strlen($cbeInstructions)>10000){
         $error='One or more payment settings exceeds the allowed length.';
     }elseif((($teleEnabled && ($teleName===''||$teleNumber===''))||($cbeEnabled&&($cbeName===''||$cbeNumber==='')))){
         $error='Enabled payment methods require an account name and account number.';
-    }else{
+    }}
+    if($error===''){
         $stmt=db()->prepare(
             'INSERT INTO payment_settings
              (id,telebirr_account_name,telebirr_account_number,cbe_birr_account_name,cbe_birr_account_number,customer_instructions,enabled,telebirr_enabled,cbe_birr_enabled,telebirr_instructions,cbe_birr_instructions,updated_by_user_id,updated_at)

@@ -88,6 +88,18 @@ try {
         DB_PASS,
         $options
     );
+    // The order-number sequence and payment workflows rely on real row locks.
+    // Some TiDB Cloud tiers expose tidb_txn_mode as read-only, so verify the
+    // effective mode instead of trying to change it from the application.
+    $serverVersion = (string)$pdo->getAttribute(PDO::ATTR_SERVER_VERSION);
+    if (stripos($serverVersion, 'tidb') !== false) {
+        $transactionMode = strtolower((string)$pdo->query('SELECT @@tidb_txn_mode')->fetchColumn());
+        if ($transactionMode !== 'pessimistic') {
+            error_log('TiDB transaction mode must be pessimistic for safe order and payment row locking.');
+            http_response_code(500);
+            exit('Database transaction mode is not supported. Please contact the administrator.');
+        }
+    }
 
 } catch (PDOException $e) {
 

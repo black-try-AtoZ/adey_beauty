@@ -4,7 +4,8 @@ ENV APP_ENV=production
 
 RUN apt-get update && apt-get install -y \
     ca-certificates \
-    && docker-php-ext-install pdo_mysql \
+    libcurl4-openssl-dev \
+    && docker-php-ext-install pdo_mysql curl \
     && a2enmod rewrite \
     && rm -rf /var/lib/apt/lists/*
 

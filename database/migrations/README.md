@@ -1,5 +1,25 @@
 # Payment workflow database migration
 
+## Order numbers and staff access upgrade
+
+Apply the new migrations after the existing payment migrations, and before deploying the corresponding PHP application version:
+
+```sh
+mysql -h DB_HOST -P DB_PORT -u DB_USER -p adey_beauty < database/migrations/004_order_numbers.sql
+php scripts/backfill_order_numbers.php
+php scripts/backfill_order_numbers.php --apply
+mysql -h DB_HOST -P DB_PORT -u DB_USER -p adey_beauty < database/migrations/005_staff_roles_and_password_policy.sql
+```
+
+Take and verify a complete backup first. Pause checkout/order creation from the time migration 004 is applied until the backfill is completed and the updated application is deployed. Run the PHP backfill using the same `DB_*` environment values as the target application. The first PHP command is a dry run; inspect the number of unnumbered rows and the planned range before using `--apply`. The script is transactional and idempotent after a successful run. It orders legacy orders by `created_at ASC, id ASC`, so existing internal IDs remain unchanged while public labels become chronological.
+
+Migration 004 adds a nullable, unique `orders.order_number` column and a singleton counter. It does not modify `orders.id`, order-item references, payment references or Chapa references. New numbers are `ADY-` followed by a zero-padded sequence. Allocation is done within checkout's database transaction.
+
+Migration 005 maps the existing `is_admin` flag into `role` exactly once: existing administrators become `administrator`; all other existing users become `customer`. It adds `cashier`, `must_change_password`, `password_changed_at` and `auth_version`, and extends payment audit actor types. The legacy `is_admin` flag remains for compatibility but application authorization uses `role`. Re-running migration 005 does not repeat the legacy role mapping, so existing cashier accounts remain cashiers.
+
+TiDB's pessimistic transaction mode is important for row-lock behavior. The application detects TiDB through the server version and verifies `SELECT @@tidb_txn_mode` is `pessimistic`; it does not attempt to modify the variable because TiDB Cloud Starter and Essential mark it read-only. New clusters default to pessimistic mode, while some upgraded clusters may retain optimistic mode. Resolve an optimistic-mode cluster before enabling checkout. See the [TiDB pessimistic transaction documentation](https://docs.pingcap.com/tidb/stable/pessimistic-transaction/) and [system-variable reference](https://docs.pingcap.com/tidb/dev/system-variables/).
+
+
 After applying `001_payment_workflow.sql`, apply
 `002_payment_method_settings.sql` to add separate Telebirr and CBE Birr enable
 flags and customer-facing instructions. It checks each column independently,
@@ -28,12 +48,7 @@ state, and signed-webhook payload hash. Do not populate them manually or
 delete their rows as part of normal order management. The application adds
 verification events to the existing append-style `payment_audit_log`.
 
-The Chapa API v2 application update does not require migration 004:
-`chapa_payment_attempts` already supports multiple rows per order and has
-unique merchant references, Chapa references, and idempotency keys, plus mode,
-status, checkout URL, and timestamps. No migration is part of the local code
-update, and this migration guide does not instruct production operators to
-re-run migration 003.
+The Chapa API v2 application update does not require an additional Chapa-specific schema migration: `chapa_payment_attempts` already supports multiple rows per order and has unique merchant references, Chapa references, and idempotency keys, plus mode, status, checkout URL, and timestamps. Migrations 004 and 005 are separate order-number and staff-access upgrades; do not re-run migration 003 as part of those changes.
 
 To confirm the migration without changing data:
 
@@ -290,3 +305,92 @@ foreign keys starting in v6.6.0 (generally available from v8.5.0); verify the
 target cluster version and test FK enforcement/performance before applying,
 especially for foreign-key-bearing tables. No receipt binaries or real payment
 account details are inserted by this migration.
+
+
+## Phase 3 and 4 additions (migrations 006)
+
+After migrations 001–005 are applied and the corresponding PHP version is deployed, back up the database and apply:
+
+```sh
+mysql -h DB_HOST -P DB_PORT -u DB_USER -p adey_beauty < database/migrations/006_product_images_and_verified_reviews.sql
+```
+
+Migration 006 adds a Cloudinary public ID column for product images, widens product/order-item image URL columns, and adds the verified-purchase flag to reviews. Existing image paths and reviews are retained. Historical reviews are marked verified only when a paid and delivered order for that user/product exists. New reviews require the same purchase condition.
+
+Product image uploads require the existing `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, and `CLOUDINARY_API_SECRET` environment variables. Product images are uploaded as public Cloudinary images under `adey-beauty/products/`; payment receipts continue using the separate authenticated receipt upload flow.
+
+## Phase 5 & 6 additions (migration 007)
+
+After migrations 001–006, take and verify a backup, then apply:
+
+```sh
+mysql -h DB_HOST -P DB_PORT -u DB_USER -p adey_beauty < database/migrations/007_contact_blog.sql
+```
+
+This creates the contact-message inbox and editorial blog tables. It does not alter existing customer, order, product, payment, or review records. The public contact form stores submissions in TiDB; the administrator inbox is `admin/contact-messages.php`. Email notifications are not included. The public journal is `blog.php`; administrators create and publish posts through `admin/blog.php`.
+
+For a fresh installation using `database/schema.sql`, the two tables are included there as well. Do not apply `007` to a fresh schema that already created both tables as part of `schema.sql` unless you first inspect the result; `CREATE TABLE IF NOT EXISTS` will leave existing definitions unchanged.
+
+Set the optional `SOCIAL_INSTAGRAM_URL`, `SOCIAL_FACEBOOK_URL`, `SOCIAL_TIKTOK_URL`, and `SOCIAL_YOUTUBE_URL` environment variables to the business's actual HTTPS profile URLs. Empty or non-HTTPS values are omitted from the footer. No social account URLs are fabricated.
+
+Dashboard charts and lists query the live orders, order_items, products, and users tables. Verify these queries on a staging copy after applying migrations 001–007. Motion effects are progressive enhancements and respect `prefers-reduced-motion`.
+
+
+## Migration 008 — login rate limiting
+
+Apply `008_login_rate_limits.sql` after migrations 001–007. It creates hashed email/IP throttle buckets; it does not store raw email addresses or IP addresses. The application allows up to 10 failed attempts per email and 30 per source IP in a 15-minute window, then temporarily blocks that bucket for 15 minutes. Successful login clears the matching buckets.
+
+## Contact email notifications
+
+Configure `RESEND_API_KEY`, `CONTACT_NOTIFICATION_EMAIL`, and `CONTACT_FROM_EMAIL` in the hosting environment. Verify the sender domain with Resend before using a production sender address. The contact form always stores the message first; a mail delivery failure is logged and does not discard the customer's message.
+
+
+## Chapa device/service-fee and reference reconciliation (009)
+
+Apply `009_chapa_fee_and_reference_reconciliation.sql` after migration 003 and
+before deploying the corresponding application code. It adds provider-reported
+amount, service/device fee, processor reference, and payment-method fields to
+`chapa_payment_attempts`; it does not alter existing order totals or existing
+payment states.
+
+```sh
+mysql -h DB_HOST -P DB_PORT -u DB_USER -p adey_beauty \
+  < database/migrations/009_chapa_fee_and_reference_reconciliation.sql
+```
+
+The application always checks the merchant amount against the order. It accepts
+a provider-reported customer debit that includes a device/service fee only when
+Chapa also reports that exact fee and `provider amount = order amount + fee`.
+It also accepts Chapa's normal representation where the merchant amount is
+reported separately from the fee. An unexplained amount difference is rejected.
+The server verifies using the stable merchant reference, then stores Chapa's
+verified provider reference; the checkout URL's final path is not treated as a
+second independent identity check when the merchant reference has already
+matched.
+
+The Chapa manual approval action is available to administrators and cashiers.
+It is a deliberate staff override, not a substitute for Chapa verification:
+staff must check the exact successful transaction in the Chapa merchant
+Dashboard, enter its transaction reference, and record a confirmation note.
+The action is CSRF-protected, transactional, records the staff actor and audit
+event, and marks the latest attempt `MANUALLY_APPROVED`. Do not use it based
+only on a customer screenshot or a browser redirect.
+
+Before applying migration 009, back up the database and inspect
+`SHOW CREATE TABLE chapa_payment_attempts`. The migration is intended to be run
+once. If it has already been partially applied, inspect each column before
+re-running; do not blindly rerun the `ALTER TABLE` statement.
+
+
+## Migration 010 — persistent customer carts and delivery profiles
+
+Apply `010_customer_cart_and_delivery_profiles.sql` after migrations 001–009 and before deploying the matching PHP application code:
+
+```sh
+mysql -h DB_HOST -P DB_PORT -u DB_USER -p adey_beauty \
+  < database/migrations/010_customer_cart_and_delivery_profiles.sql
+```
+
+The migration creates `customer_cart_items` and `customer_delivery_profiles`. It does not alter or delete existing users, orders, order items, payment attempts, or historical shipping addresses. Signed-in customer cart quantities are saved by account and restored at login; guest carts remain session-based. The latest submitted delivery address, phone, and zone are saved per customer and prefilled on the next checkout. Customers can edit the values before continuing. A successfully placed order clears the current cart rows. The migration uses `CREATE TABLE IF NOT EXISTS`; verify the two table definitions and the migration marker before considering it complete.
+
+For a fresh database created from `database/schema.sql`, both tables are already included; do not run the full schema over an existing production database.

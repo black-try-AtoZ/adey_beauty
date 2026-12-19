@@ -3,13 +3,14 @@ require_once 'functions.php';
 require_once __DIR__ . '/chapa.php';
 require_login();
 
-$orderId = (int)($_GET['order'] ?? 0);
+$orderId = filter_var($_GET['order'] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 0]]);
+if ($orderId === false) { http_response_code(400); exit('Invalid order reference.'); }
 
 if ($orderId > 0) {
     $stmt = db()->prepare('SELECT * FROM orders WHERE id=?');
     $stmt->execute([$orderId]);
     $order = $stmt->fetch();
-    if (!$order || !user_order_access($order)) {
+    if (!$order || !is_customer() || (int)$order['user_id'] !== (int)current_user()['id']) {
         http_response_code(404);
         exit('Order not found.');
     }
@@ -32,7 +33,8 @@ if ($orderId > 0) {
 
     if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         verify_csrf();
-        $submittedNonce = (string)($_POST['submission_nonce'] ?? '');
+        $submittedNonceValue = $_POST['submission_nonce'] ?? '';
+        $submittedNonce = is_string($submittedNonceValue) ? $submittedNonceValue : '';
         if (!hash_equals($nonce, $submittedNonce)) {
             $error = 'This payment submission was already processed. Refresh the page and review the current status.';
         } elseif (!$methodEnabled) {
@@ -40,11 +42,12 @@ if ($orderId > 0) {
         } elseif (in_array($order['payment_status'], ['Paid', 'Cancelled'], true)) {
             $error = 'A receipt cannot be submitted for this order.';
         } elseif ($order['payment_status'] === 'Pending' && $hasPendingReceipt) {
-            $error = 'This payment is already awaiting administrator review.';
+            $error = 'This payment is already awaiting staff review.';
         } elseif (!in_array($order['payment_status'], ['Awaiting Payment', 'Rejected', 'Pending'], true)) {
             $error = 'This order is not eligible for a receipt submission.';
         } else {
-            $amount = filter_var($_POST['submitted_amount'] ?? null, FILTER_VALIDATE_FLOAT);
+            $amountRaw = $_POST['submitted_amount'] ?? null;
+            $amount = is_string($amountRaw) && preg_match('/^[0-9]{1,8}(?:\.[0-9]{1,2})?$/', $amountRaw) ? (float)$amountRaw : false;
             if ($amount === false || abs((float)$amount - (float)$order['total_price']) > 0.001) {
                 $error = 'The submitted amount does not match the order total (' . money($order['total_price']) . ').';
             }
@@ -58,8 +61,9 @@ if ($orderId > 0) {
         }
 
         if ($error === '') {
-            $reference = trim((string)($_POST['transaction_reference'] ?? ''));
-            if (strlen($reference) > 255) {
+            $referenceRaw = $_POST['transaction_reference'] ?? '';
+            $reference = is_string($referenceRaw) ? trim($referenceRaw) : '';
+            if (!is_string($referenceRaw) || strlen($reference) > 255) {
                 $error = 'Transaction reference is too long.';
             } else {
                 $reference = $reference !== '' ? $reference : null;
@@ -88,7 +92,7 @@ if ($orderId > 0) {
                 $pendingCheck = db()->prepare("SELECT id FROM payment_receipts WHERE order_id=? AND review_status='Pending' LIMIT 1");
                 $pendingCheck->execute([$orderId]);
                 if ($pendingCheck->fetchColumn()) {
-                    throw new PaymentWorkflowException('This payment is already awaiting administrator review.');
+                    throw new PaymentWorkflowException('This payment is already awaiting staff review.');
                 }
 
                 $upload = cloudinary_upload_receipt(
@@ -131,7 +135,7 @@ if ($orderId > 0) {
                 );
                 db()->commit();
                 unset($_SESSION[$nonceKey]);
-                flash('Receipt submitted. Payment status is Pending until an administrator verifies it.', 'success');
+                flash('Receipt submitted. Payment status is Pending until an authorized staff member verifies it.', 'success');
                 redirect('order.php?id=' . $orderId);
             } catch (PaymentWorkflowException $e) {
                 if (db()->inTransaction()) db()->rollBack();
@@ -158,7 +162,7 @@ if ($orderId > 0) {
 ?>
 <div class="checkout-wrap">
     <h1>Submit <?=e($methodName)?> payment</h1>
-    <p class="alert alert-error">Submitting a receipt does not confirm payment. An administrator must verify it.</p>
+    <p class="alert alert-error">Submitting a receipt does not confirm payment. Authorized staff must verify it.</p>
     <?php if ($error): ?><div class="alert alert-error"><?=e($error)?></div><?php endif; ?>
     <?php if (!$methodEnabled): ?>
         <div class="alert alert-error">This payment method is currently unavailable.</div>
@@ -193,7 +197,7 @@ if ($orderId > 0) {
             <button class="btn full" type="submit">Submit payment receipt</button>
         </form>
         <?php elseif ($order['payment_status'] === 'Pending'): ?>
-            <div class="alert alert-info">Your payment is Pending and is awaiting administrator verification.</div>
+            <div class="alert alert-info">Your payment is Pending and is awaiting staff verification.</div>
         <?php endif; ?>
     <?php endif; ?>
 </div>

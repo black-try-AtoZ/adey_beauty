@@ -2,8 +2,14 @@
 require_once 'functions.php';
 $pageTitle='Adey Beauty Ethiopia | Skincare rooted in Ethiopia';
 $pageCss='home.css'; $pageJs='home.js';
-$keyword=trim($_GET['q']??''); $skin=trim($_GET['skin']??'All');
-$page=max(1,(int)($_GET['page']??1)); $perPage=12;
+$keywordRaw=$_GET['q']??'';$skinRaw=$_GET['skin']??'All';$pageRaw=$_GET['page']??'1';
+$keyword=is_string($keywordRaw)?trim($keywordRaw):'';$skin=is_string($skinRaw)?trim($skinRaw):'All';
+if(strlen($keyword)>100)$keyword=substr($keyword,0,100);
+$allowedSkins=['All'];
+$skinTypesForValidation=db()->query("SELECT DISTINCT skin_type FROM products WHERE skin_type<>''")->fetchAll(PDO::FETCH_COLUMN);
+$allowedSkins=array_merge($allowedSkins,$skinTypesForValidation);
+if(!in_array($skin,$allowedSkins,true))$skin='All';
+$page=filter_var($pageRaw,FILTER_VALIDATE_INT,['options'=>['min_range'=>1,'max_range'=>100000]]);if($page===false)$page=1;$perPage=12;
 $where=[];$params=[];
 if($keyword!==''){ $where[]='(name LIKE ? OR brand LIKE ? OR category LIKE ?)'; $like='%'.$keyword.'%'; array_push($params,$like,$like,$like); }
 if($skin!=='All'){ $where[]='skin_type=?';$params[]=$skin; }

@@ -1,5 +1,10 @@
 <?php
 require_once 'functions.php';
+if (is_staff()) redirect(is_admin() ? 'admin/index.php' : 'admin/payment-approvals.php');
+if (!current_user() && isset($_SESSION['cart_owner_user_id'])) {
+    // Do not expose a signed-in customer's saved cart to a guest using the same browser.
+    unset($_SESSION['cart'], $_SESSION['cart_owner_user_id']);
+}
 $isAjax = strtolower($_SERVER['HTTP_X_REQUESTED_WITH'] ?? '') === 'xmlhttprequest';
 $parseInteger = static function ($value) {
 	return is_string($value) || is_int($value) ? filter_var($value, FILTER_VALIDATE_INT) : false;
@@ -82,6 +87,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 		$success = false;
 		$message = 'Invalid cart action.';
 	}
+
+	if ($success) {
+        try {
+            cart_persist_for_current_user();
+        } catch (Throwable $e) {
+            error_log('Customer cart persistence failed: ' . $e->getMessage());
+            $success = false;
+            $message = 'Your cart could not be saved. Please try again.';
+        }
+    }
 
 	if ($isAjax) {
 		http_response_code($success ? 200 : 422);
