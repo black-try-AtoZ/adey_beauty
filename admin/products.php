@@ -26,9 +26,11 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST') {
     }
 
     $fields = [];
-    foreach (['name'=>[1,190], 'description'=>[1,10000], 'brand'=>[1,120], 'category'=>[1,100], 'skin_type'=>[1,120]] as $field=>$limits) {
+    foreach (['name'=>[2,190], 'description'=>[1,10000], 'brand'=>[2,120], 'category'=>[2,100], 'skin_type'=>[2,120]] as $field=>$limits) {
         $value = $_POST[$field] ?? null;
-        $validation = validate_text_input($value, ucfirst(str_replace('_',' ',$field)), $limits[0], $limits[1]);
+        $validation = $field === 'description'
+            ? validate_text_input($value, 'Description', $limits[0], $limits[1])
+            : validate_catalog_text($value, ucfirst(str_replace('_',' ',$field)), $limits[0], $limits[1]);
         if ($validation) $error = $validation;
         $fields[$field] = is_string($value) ? trim($value) : '';
     }
@@ -107,11 +109,11 @@ $rows=db()->query('SELECT * FROM products ORDER BY id DESC')->fetchAll();
 <h2><?=$edit?'Edit product':'Add product'?></h2>
 <input type="hidden" name="csrf" value="<?=e(csrf_token())?>"><input type="hidden" name="id" value="<?=e($edit['id']??0)?>">
 <?php foreach(['name'=>'Product name','brand'=>'Brand','category'=>'Category','skin_type'=>'Skin type','price'=>'Price (ETB)','stock'=>'Stock quantity'] as $key=>$label): ?>
-<div class="form-group"><label for="product_<?=e($key)?>"><?=e($label)?></label><input id="product_<?=e($key)?>" class="form-control" type="<?= $key==='price'?'number':($key==='stock'?'number':'text') ?>" <?= $key==='price'?'min="0.01" step="0.01"':($key==='stock'?'min="0" step="1"':'') ?> name="<?=e($key)?>" value="<?=e($edit[$key]??($key==='brand'?'Adey Beauty':($key==='category'?'Skincare':($key==='skin_type'?'All Skin Types':''))))?>" maxlength="<?=in_array($key,['name','brand','category','skin_type'])?190:30?>" <?=in_array($key,['name','price','stock'])?'required':''?>></div>
+<div class="form-group"><label for="product_<?=e($key)?>"><?=e($label)?></label><input id="product_<?=e($key)?>" class="form-control" type="<?= $key==='price'?'number':($key==='stock'?'number':'text') ?>" <?= $key==='price'?'min="0.01" max="99999999.99" step="0.01" inputmode="decimal"':($key==='stock'?'min="0" max="999999999" step="1" inputmode="numeric"':(in_array($key,['name','brand','category','skin_type'],true)?'minlength="2" pattern=".*[\p{L}].*" title="Include at least one letter."':'')) ?> name="<?=e($key)?>" value="<?=e($edit[$key]??($key==='brand'?'Adey Beauty':($key==='category'?'Skincare':($key==='skin_type'?'All Skin Types':''))))?>" maxlength="<?= $key==='name'?190:($key==='brand'||$key==='skin_type'?120:($key==='category'?100:30)) ?>" required></div>
 <?php endforeach; ?>
 <div class="form-group"><label for="product_image">Product image (JPEG, PNG or WebP; max 8 MB) <?=$edit?'— choose only to replace current image':'— required'?></label><input id="product_image" class="form-control" type="file" name="product_image" accept="image/jpeg,image/png,image/webp" <?=$edit?'':'required'?>></div>
 <?php if($edit): ?><div class="form-group"><img src="<?=e(product_image($edit['image']))?>" alt="Current product image" style="max-width:140px;height:auto"></div><?php endif; ?>
-<div class="form-group"><label for="product_description">Description</label><textarea id="product_description" class="form-control" name="description" rows="5" maxlength="10000" required><?=e($edit['description']??'')?></textarea></div>
+<div class="form-group"><label for="product_description">Description</label><textarea id="product_description" class="form-control" name="description" rows="5" minlength="1" maxlength="10000" required><?=e($edit['description']??'')?></textarea></div>
 <button class="btn" type="submit"><?=$edit?'Save changes':'Add product'?></button><?php if($edit): ?> <a class="btn btn-outline" href="products.php">Cancel</a><?php endif; ?>
 </form>
 <div class="table-wrap"><table><thead><tr><th>Product</th><th>Price</th><th>Stock</th><th>Actions</th></tr></thead><tbody><?php foreach($rows as $p): ?><tr><td><?=e($p['name'])?></td><td><?=money($p['price'])?></td><td><?=(int)$p['stock']?></td><td class="actions"><a href="?edit=<?=(int)$p['id']?>">Edit</a><form method="post" class="inline-form" onsubmit="return confirm('Delete this product?')"><input type="hidden" name="csrf" value="<?=e(csrf_token())?>"><input type="hidden" name="action" value="delete"><input type="hidden" name="id" value="<?=(int)$p['id']?>"><button class="link-button" type="submit">Delete</button></form></td></tr><?php endforeach; ?></tbody></table></div>

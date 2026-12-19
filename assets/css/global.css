@@ -10,3 +10,41 @@ nav .nav-logout{margin:0;padding:0}nav .nav-logout button{background:none;border
 @media(max-width:850px){.blog-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.dashboard-grid{grid-template-columns:1fr}.contact-layout{grid-template-columns:1fr}}
 @media(max-width:560px){.blog-grid{grid-template-columns:1fr}.blog-card img{height:200px}.inbox-top{display:block}.bar-chart{gap:5px}.bar-label{font-size:.62rem}.bar-value{font-size:.65rem}}
 @media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}*,*::before,*::after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important}.motion-ready .reveal{opacity:1;transform:none}}
+
+
+/* Accessible footer social links and icons */
+.footer-inner {
+    grid-template-columns: 2fr 1fr 1.5fr 1.2fr;
+}
+.social-links {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+.footer-inner .social-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    width: max-content;
+    margin: 0;
+}
+.social-link svg {
+    width: 22px;
+    height: 22px;
+    flex: 0 0 22px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.8;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+}
+.social-link .icon-filled,
+.social-link .icon-dot {
+    fill: currentColor;
+    stroke: none;
+}
+@media(max-width:760px) {
+    .footer-inner {
+        grid-template-columns: 1fr;
+    }
+}

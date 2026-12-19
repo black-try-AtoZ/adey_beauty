@@ -14,7 +14,7 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST') {
     } else {
         $name = trim($name);
         $email = trim($email);
-        if ($name === '' || strlen($name) > 120 || !filter_var($email, FILTER_VALIDATE_EMAIL) || strlen($email) > 190 ||
+        if (validate_person_name($name, 'Name', 2, 120) !== null || !filter_var($email, FILTER_VALIDATE_EMAIL) || strlen($email) > 190 ||
             strlen($password) < 12 || strlen($password) > 72 || $password !== $confirm) {
             flash('Enter a valid name and email. Passwords must match and contain 12–72 characters.', 'error');
         } else {
@@ -53,5 +53,5 @@ $pageTitle = 'Create account';
 $pageCss = 'auth.css';
 require 'includes/header.php';
 ?>
-<div class="auth-wrap"><form class="form-card" method="post"><span class="eyebrow">JOIN THE ADEY COMMUNITY</span><h1>Create account</h1><input type="hidden" name="csrf" value="<?=e(csrf_token())?>"><div class="form-group"><label>Full name</label><input class="form-control" name="name" maxlength="120" required autocomplete="name"></div><div class="form-group"><label>Email address</label><input class="form-control" type="email" name="email" maxlength="190" required autocomplete="email"></div><div class="form-group"><label>Password</label><input class="form-control" type="password" name="password" minlength="12" maxlength="72" required autocomplete="new-password"></div><div class="form-group"><label>Confirm password</label><input class="form-control" type="password" name="confirm_password" minlength="12" maxlength="72" required autocomplete="new-password"></div><button class="btn full" type="submit">Create account</button><p class="auth-bottom">Already have an account? <a href="login.php">Sign in</a></p></form></div>
+<div class="auth-wrap"><form class="form-card" method="post"><span class="eyebrow">JOIN THE ADEY COMMUNITY</span><h1>Create account</h1><input type="hidden" name="csrf" value="<?=e(csrf_token())?>"><div class="form-group"><label>Full name</label><input class="form-control" name="name" maxlength="120" minlength="2" pattern="[\p{L}\p{M}]+(?:[ '\u2019\u2010-][\p{L}\p{M}]+)*" title="Use letters, spaces, hyphens or apostrophes only." required autocomplete="name"></div><div class="form-group"><label>Email address</label><input class="form-control" type="email" name="email" maxlength="190" required autocomplete="email"></div><div class="form-group"><label>Password</label><input class="form-control" type="password" name="password" minlength="12" maxlength="72" required autocomplete="new-password"></div><div class="form-group"><label>Confirm password</label><input class="form-control" type="password" name="confirm_password" minlength="12" maxlength="72" required autocomplete="new-password"></div><button class="btn full" type="submit">Create account</button><p class="auth-bottom">Already have an account? <a href="login.php">Sign in</a></p></form></div>
 <?php require 'includes/footer.php'; ?>

@@ -20,11 +20,37 @@ if($_SERVER['REQUEST_METHOD']==='POST'){
     $cbeInstructions=$rawSettings['cbe_birr_instructions']??'';
     $teleEnabled=isset($_POST['telebirr_enabled'])?1:0;
     $cbeEnabled=isset($_POST['cbe_birr_enabled'])?1:0;
-    if($error==='') { if(strlen($teleName)>190||strlen($teleNumber)>80||strlen($cbeName)>190||strlen($cbeNumber)>80||strlen($teleInstructions)>10000||strlen($cbeInstructions)>10000){
-        $error='One or more payment settings exceeds the allowed length.';
-    }elseif((($teleEnabled && ($teleName===''||$teleNumber===''))||($cbeEnabled&&($cbeName===''||$cbeNumber==='')))){
-        $error='Enabled payment methods require an account name and account number.';
-    }}
+    if ($error === '') {
+        foreach ([
+            ['Telebirr', $teleEnabled, $teleName, $teleNumber],
+            ['CBE Birr', $cbeEnabled, $cbeName, $cbeNumber],
+        ] as [$method, $enabled, $accountName, $accountNumber]) {
+            if ($accountName !== '' && validate_person_name($accountName, $method . ' account name', 2, 190) !== null) {
+                $error = $method . ' account name must contain a valid name using letters, spaces, hyphens or apostrophes.';
+                break;
+            }
+
+            if ($accountNumber !== '' && validate_payment_account_number($accountNumber) !== null) {
+                $error = $method . ' account number must contain 6–30 digits only.';
+                break;
+            }
+
+            if ($enabled && ($accountName === '' || $accountNumber === '')) {
+                $error = 'Enabled payment methods require an account name and account number.';
+                break;
+            }
+        }
+
+        if ($error === '') {
+            $problem = validate_text_input($teleInstructions, 'Telebirr instructions', 0, 10000);
+            if ($problem !== null) $error = $problem;
+        }
+
+        if ($error === '') {
+            $problem = validate_text_input($cbeInstructions, 'CBE Birr instructions', 0, 10000);
+            if ($problem !== null) $error = $problem;
+        }
+    }
     if($error===''){
         $stmt=db()->prepare(
             'INSERT INTO payment_settings
@@ -74,14 +100,14 @@ require '_header.php';
 <input type="hidden" name="csrf" value="<?=e(csrf_token())?>">
 <h2>Telebirr</h2>
 <label><input type="checkbox" name="telebirr_enabled" <?=($settings&& (int)$settings['telebirr_enabled']===1)?'checked':''?>> Enabled</label>
-<div class="form-group"><label>Account name</label><input class="form-control" name="telebirr_account_name" maxlength="190" value="<?=e($settings['telebirr_account_name']??'')?>"></div>
-<div class="form-group"><label>Account number</label><input class="form-control" name="telebirr_account_number" maxlength="80" value="<?=e($settings['telebirr_account_number']??'')?>"></div>
-<div class="form-group"><label>Payment instructions</label><textarea class="form-control" name="telebirr_instructions"><?=e($settings['telebirr_instructions']??'')?></textarea></div>
+<div class="form-group"><label>Account name</label><input class="form-control" name="telebirr_account_name" minlength="2" maxlength="190" pattern="[\p{L}\p{M}]+(?:[ '\u2019\u2010-][\p{L}\p{M}]+)*" title="Use letters, spaces, hyphens or apostrophes only." value="<?=e($settings['telebirr_account_name']??'')?>"></div>
+<div class="form-group"><label>Account number</label><input class="form-control" name="telebirr_account_number" type="text" inputmode="numeric" pattern="[0-9]{6,30}" minlength="6" maxlength="30" title="Enter 6–30 digits only." value="<?=e($settings['telebirr_account_number']??'')?>"></div>
+<div class="form-group"><label>Payment instructions</label><textarea class="form-control" name="telebirr_instructions" maxlength="10000"><?=e($settings['telebirr_instructions']??'')?></textarea></div>
 <h2>CBE Birr</h2>
 <label><input type="checkbox" name="cbe_birr_enabled" <?=($settings&&(int)$settings['cbe_birr_enabled']===1)?'checked':''?>> Enabled</label>
-<div class="form-group"><label>Account name</label><input class="form-control" name="cbe_birr_account_name" maxlength="190" value="<?=e($settings['cbe_birr_account_name']??'')?>"></div>
-<div class="form-group"><label>Account number</label><input class="form-control" name="cbe_birr_account_number" maxlength="80" value="<?=e($settings['cbe_birr_account_number']??'')?>"></div>
-<div class="form-group"><label>Payment instructions</label><textarea class="form-control" name="cbe_birr_instructions"><?=e($settings['cbe_birr_instructions']??'')?></textarea></div>
+<div class="form-group"><label>Account name</label><input class="form-control" name="cbe_birr_account_name" minlength="2" maxlength="190" pattern="[\p{L}\p{M}]+(?:[ '\u2019\u2010-][\p{L}\p{M}]+)*" title="Use letters, spaces, hyphens or apostrophes only." value="<?=e($settings['cbe_birr_account_name']??'')?>"></div>
+<div class="form-group"><label>Account number</label><input class="form-control" name="cbe_birr_account_number" type="text" inputmode="numeric" pattern="[0-9]{6,30}" minlength="6" maxlength="30" title="Enter 6–30 digits only." value="<?=e($settings['cbe_birr_account_number']??'')?>"></div>
+<div class="form-group"><label>Payment instructions</label><textarea class="form-control" name="cbe_birr_instructions" maxlength="10000"><?=e($settings['cbe_birr_instructions']??'')?></textarea></div>
 <button class="btn" type="submit">Save payment settings</button>
 </form>
 <?php require __DIR__.'/../includes/footer.php'; ?>

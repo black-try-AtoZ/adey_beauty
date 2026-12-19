@@ -1,4 +1,5 @@
 <?php
+require_once __DIR__ . '/includes/validation.php';
 require_once __DIR__ . '/config.php';
 require_once __DIR__ . '/includes/order_numbers.php';
 
@@ -307,14 +308,6 @@ function product_image($image) {
     return 'assets/' . ltrim($image, '/');
 }
 
-function validate_text_input($value, $label, $minLength = 0, $maxLength = 255) {
-    if (!is_string($value)) return $label . ' must be text.';
-    $value = trim($value);
-    $length = function_exists('mb_strlen') ? mb_strlen($value, 'UTF-8') : strlen($value);
-    if ($length < $minLength) return $label . ' is required.';
-    if ($length > $maxLength) return $label . ' must be ' . $maxLength . ' characters or fewer.';
-    return null;
-}
 
 function validate_product_image_upload($file) {
     if (!is_array($file)) return 'Select a valid product image.';

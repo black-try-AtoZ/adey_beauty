@@ -18,7 +18,7 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST') {
         } else {
             $name = trim($name);
             $email = trim($email);
-            if ($name === '' || strlen($name) > 120 || !filter_var($email, FILTER_VALIDATE_EMAIL) || strlen($email) > 190 ||
+            if (validate_person_name($name, 'Name', 2, 120) !== null || !filter_var($email, FILTER_VALIDATE_EMAIL) || strlen($email) > 190 ||
                 !in_array($role, ['administrator', 'cashier'], true)) {
                 $error = 'Enter a valid name, email address, and staff role.';
             } else {
@@ -143,7 +143,7 @@ require '_header.php';
     <form method="post" class="form-grid">
         <input type="hidden" name="csrf" value="<?=e(csrf_token())?>">
         <input type="hidden" name="action" value="create_staff">
-        <div class="form-group"><label for="staff-name">Full name</label><input class="form-control" id="staff-name" name="name" maxlength="120" required></div>
+        <div class="form-group"><label for="staff-name">Full name</label><input class="form-control" id="staff-name" name="name" maxlength="120" minlength="2" pattern="[\p{L}\p{M}]+(?:[ '\u2019\u2010-][\p{L}\p{M}]+)*" title="Use letters, spaces, hyphens or apostrophes only." required></div>
         <div class="form-group"><label for="staff-email">Email address</label><input class="form-control" id="staff-email" name="email" type="email" maxlength="190" required></div>
         <div class="form-group"><label for="staff-role">Role</label><select class="form-control" id="staff-role" name="role" required><option value="cashier">Cashier</option><option value="administrator">Administrator</option></select></div>
         <div class="form-group" style="display:flex;align-items:end"><button class="btn" type="submit">Create staff account</button></div>

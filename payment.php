@@ -62,10 +62,11 @@ if ($orderId > 0) {
 
         if ($error === '') {
             $referenceRaw = $_POST['transaction_reference'] ?? '';
-            $reference = is_string($referenceRaw) ? trim($referenceRaw) : '';
-            if (!is_string($referenceRaw) || strlen($reference) > 255) {
-                $error = 'Transaction reference is too long.';
+            $referenceError = validate_payment_reference($referenceRaw, true);
+            if ($referenceError !== null) {
+                $error = $referenceError;
             } else {
+                $reference = trim($referenceRaw);
                 $reference = $reference !== '' ? $reference : null;
             }
         }
@@ -184,11 +185,11 @@ if ($orderId > 0) {
             <input type="hidden" name="submission_nonce" value="<?=e($nonce)?>">
             <div class="form-group">
                 <label for="submitted_amount">Amount submitted (ETB)</label>
-                <input id="submitted_amount" class="form-control" name="submitted_amount" type="number" min="0" step="0.01" value="<?=e(number_format((float)$order['total_price'], 2, '.', ''))?>" required>
+                <input id="submitted_amount" class="form-control" name="submitted_amount" type="number" inputmode="decimal" min="<?=e(number_format((float)$order['total_price'], 2, '.', ''))?>" max="<?=e(number_format((float)$order['total_price'], 2, '.', ''))?>" step="0.01" value="<?=e(number_format((float)$order['total_price'], 2, '.', ''))?>" required>
             </div>
             <div class="form-group">
                 <label for="transaction_reference">Transaction reference (optional)</label>
-                <input id="transaction_reference" class="form-control" name="transaction_reference" maxlength="255" value="<?=e($order['transaction_reference'] ?? '')?>">
+                <input id="transaction_reference" class="form-control" name="transaction_reference" maxlength="255" pattern="[A-Za-z0-9][A-Za-z0-9._:/-]{0,254}" title="Use letters, digits, dots, underscores, colons, slashes or hyphens only." value="<?=e($order['transaction_reference'] ?? '')?>">
             </div>
             <div class="form-group">
                 <label for="receipt">Receipt image (JPEG, PNG, or WebP; maximum 5 MB)</label>

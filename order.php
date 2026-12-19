@@ -72,7 +72,7 @@ if($_SERVER['REQUEST_METHOD']==='POST'){
             flash('Enter the Chapa transaction reference shown in the Chapa dashboard.','error');
             redirect('order.php?id='.$id);
         }
-        if(strlen($note)<10 || strlen($note)>2000){
+        if(validate_text_input($note, 'Confirmation note', 10, 2000) !== null){
             flash('Explain how you confirmed the successful payment (at least 10 characters).','error');
             redirect('order.php?id='.$id);
         }
@@ -125,7 +125,7 @@ if($_SERVER['REQUEST_METHOD']==='POST'){
     if(can_review_manual_payments() && $action==='reject'){
         $reasonValue=$_POST['rejection_reason']??'';
         $reason=is_string($reasonValue)?trim($reasonValue):'';
-        if(strlen($reason)<10){
+        if(validate_text_input($reason, 'Rejection reason', 10, 2000) !== null){
             flash('Provide a meaningful rejection reason of at least 10 characters.','error');
             redirect('order.php?id='.$id);
         }
@@ -236,7 +236,7 @@ require 'includes/header.php';
         <div class="form-group"><strong>Manual Chapa approval</strong><p class="muted">Use this only after independently locating this exact transaction in the Chapa merchant dashboard and confirming it is successful, for the correct amount and currency. This is a staff override; it does not call Chapa.</p></div>
         <form method="post" class="admin-actions">
             <input type="hidden" name="csrf" value="<?=e(csrf_token())?>">
-            <label class="form-group"><span>Chapa transaction reference</span><input class="form-control" name="chapa_transaction_reference" minlength="4" maxlength="255" required></label>
+            <label class="form-group"><span>Chapa transaction reference</span><input class="form-control" name="chapa_transaction_reference" minlength="4" maxlength="255" pattern="[A-Za-z0-9._:-]{4,255}" title="Use letters, digits, dots, underscores, colons or hyphens." required></label>
             <label class="form-group"><span>Confirmation note</span><textarea class="form-control" name="chapa_approval_note" minlength="10" maxlength="2000" required placeholder="Confirmed successful in Chapa dashboard; amount and currency match..."></textarea></label>
             <button class="btn" name="action" value="approve_chapa_manual" onclick="return confirm('Have you confirmed this exact successful transaction in the Chapa dashboard?');">Manually approve Chapa payment</button>
         </form>

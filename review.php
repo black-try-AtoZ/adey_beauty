@@ -1,6 +1,6 @@
 <?php
 require_once 'functions.php';
-require_customer();
+require_login();
 if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST') redirect('index.php');
 verify_csrf();
 $productId = filter_var($_POST['product_id'] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
@@ -18,18 +18,15 @@ $product->execute([$productId]);
 if (!$product->fetchColumn()) { flash('Product not found.', 'error'); redirect('index.php'); }
 $purchase = db()->prepare("SELECT 1 FROM orders o JOIN order_items oi ON oi.order_id=o.id WHERE o.user_id=? AND oi.product_id=? AND o.payment_status='Paid' AND o.delivery_status='Delivered' LIMIT 1");
 $purchase->execute([current_user()['id'], $productId]);
-if (!$purchase->fetchColumn()) {
-    flash('Reviews are available after you have purchased and received this product.', 'error');
-    redirect('product.php?id=' . $productId);
-}
+$verifiedPurchase = $purchase->fetchColumn() ? 1 : 0;
 try {
     db()->beginTransaction();
-    $stmt = db()->prepare('INSERT INTO reviews(product_id,user_id,rating,comment,verified_purchase) VALUES(?,?,?,?,1)');
-    $stmt->execute([$productId, current_user()['id'], $rating, trim($commentRaw)]);
+    $stmt = db()->prepare('INSERT INTO reviews(product_id,user_id,rating,comment,verified_purchase) VALUES(?,?,?,?,?)');
+    $stmt->execute([$productId, current_user()['id'], $rating, trim($commentRaw), $verifiedPurchase]);
     $update = db()->prepare('UPDATE products SET num_reviews=(SELECT COUNT(*) FROM reviews WHERE product_id=?),rating=(SELECT COALESCE(AVG(rating),0) FROM reviews WHERE product_id=?) WHERE id=?');
     $update->execute([$productId, $productId, $productId]);
     db()->commit();
-    flash('Thank you for sharing your verified-purchase review.');
+    flash($verifiedPurchase ? 'Thank you for sharing your verified-purchase review.' : 'Thank you for sharing your review.');
 } catch (PDOException $e) {
     if (db()->inTransaction()) db()->rollBack();
     if (($e->errorInfo[1] ?? null) == 1062) {

@@ -21,7 +21,12 @@ $chapaOrders = db()->query(
             a.provider_amount_minor,a.service_fee_minor,a.processor_reference
      FROM orders o
      JOIN users u ON u.id=o.user_id
-     JOIN chapa_payment_attempts a ON a.id=(SELECT MAX(a2.id) FROM chapa_payment_attempts a2 WHERE a2.order_id=o.id)
+     JOIN (
+          SELECT order_id, MAX(id) AS latest_attempt_id
+          FROM chapa_payment_attempts
+          GROUP BY order_id
+      ) latest ON latest.order_id=o.id
+      JOIN chapa_payment_attempts a ON a.id=latest.latest_attempt_id
      WHERE o.payment_method='Chapa' AND o.payment_status<>'Paid'
        AND a.status NOT IN ('SUCCESS','MANUALLY_APPROVED')
      ORDER BY o.created_at ASC,o.id ASC"

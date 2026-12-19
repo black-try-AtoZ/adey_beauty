@@ -4,7 +4,9 @@ $pageTitle='Adey Beauty Ethiopia | Skincare rooted in Ethiopia';
 $pageCss='home.css'; $pageJs='home.js';
 $keywordRaw=$_GET['q']??'';$skinRaw=$_GET['skin']??'All';$pageRaw=$_GET['page']??'1';
 $keyword=is_string($keywordRaw)?trim($keywordRaw):'';$skin=is_string($skinRaw)?trim($skinRaw):'All';
-if(strlen($keyword)>100)$keyword=substr($keyword,0,100);
+if (validate_text_input($keyword, 'Search', 0, 100) !== null) {
+    $keyword = '';
+}
 $allowedSkins=['All'];
 $skinTypesForValidation=db()->query("SELECT DISTINCT skin_type FROM products WHERE skin_type<>''")->fetchAll(PDO::FETCH_COLUMN);
 $allowedSkins=array_merge($allowedSkins,$skinTypesForValidation);
@@ -35,7 +37,7 @@ require 'includes/header.php';
 <?php if(!$keyword && $top): ?><section class="top-rated"><div class="section-heading"><div><span class="eyebrow">CUSTOMER FAVOURITES</span><h2>Top rated essentials</h2></div></div><div class="product-grid"><?php foreach($top as $p): require 'includes/product-card.php'; endforeach; ?></div></section><?php endif; ?>
 <section id="products-catalog">
  <div class="section-heading"><div><span class="eyebrow">THE ADEY COLLECTION</span><h2><?= $keyword?'Search results':'Latest products' ?></h2><p class="muted"><?= $total ?> products to explore</p></div>
- <form class="search-form" method="get"><input type="search" name="q" value="<?=e($keyword)?>" placeholder="Search skincare..."><button class="btn">Search</button></form></div>
+ <form class="search-form" method="get"><input type="search" name="q" maxlength="100" value="<?=e($keyword)?>" placeholder="Search skincare..."><button class="btn">Search</button></form></div>
  <div class="filter-row"><span>Filter by skin type</span><a class="<?= $skin==='All'?'selected':'' ?>" href="?q=<?=urlencode($keyword)?>">All</a><?php foreach($skinTypes as $st): ?><a class="<?= $skin===$st?'selected':'' ?>" href="?q=<?=urlencode($keyword)?>&skin=<?=urlencode($st)?>"><?=e($st)?></a><?php endforeach; ?></div>
  <?php if($products): ?><div class="product-grid"><?php foreach($products as $p): require 'includes/product-card.php'; endforeach; ?></div>
  <div class="pagination"><?php for($i=1;$i<=$pages;$i++): ?><a class="<?=$i===$page?'active':''?>" href="?q=<?=urlencode($keyword)?>&skin=<?=urlencode($skin)?>&page=<?=$i?>"><?=$i?></a><?php endfor; ?></div>
